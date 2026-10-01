@@ -1,0 +1,255 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+    "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<!--
+    예약충전 배치 - "오늘 실행 대상" 수집 쿼리.
+    근거/설계 배경: docs/예약충전-배치-수집쿼리.md 참고 (java-goods-legacy 의
+    PEAAutoChargeServiceImpl.getRsvChrgList() / calculateNextChrgDate() 역방향 재현).
+
+    ⚠️ 대상 테이블(AP_CUST_*)은 hmbatch 자기 스키마가 아니라 java-goods-legacy 쪽 스키마(MMALL)에
+       있다. 그래서 전부 "MMALL." 을 붙여서 참조한다. 로컬 개발 환경에서는
+       (SYS로 아래 실행, 1회성) 아래처럼 hmbatch 계정에 조회 권한을 부여해둬야 동작한다:
+           GRANT SELECT ON AP_CUST_RSV_CHRG_REQ_DTL   TO hmbatch;
+           GRANT SELECT ON AP_CUST_CHRG_ACNT_MNG      TO hmbatch;
+           GRANT SELECT ON AP_CUST_PNT_AUTO_CHRG_HIS  TO hmbatch;
+           GRANT INSERT ON AP_CUST_PNT_AUTO_CHRG_HIS  TO hmbatch;  (chargeOne() 결제 이력 적재용, 2026-09-30 추가)
+           GRANT SELECT ON AP_CUST_PNT_INF            TO hmbatch;
+           GRANT SELECT ON CU_CUST_INF                TO hmbatch;  (결제 요청용 고객명/이메일 조회, 2026-09-30 추가)
+       실제 회사 환경에서는 스키마 접두어를 직접 박기보다 DB Link/동의어(synonym)를 쓰는 게
+       일반적일 것으로 추정 - 여기선 로컬에 두 스키마가 따로 있어서 가장 단순한 방식으로 연결.
+
+    RSV_CHRG_MTHD_GBCD(예약충전방법구분) 로 배치를 2개로 나눔:
+      - 01 금액부족 → selectRsvChrgTargetByBalance
+      - 02 지정일   → selectRsvChrgTargetBySchedule
+    두 배치는 트리거 조건이 완전히 다르므로 같은 쿼리에 억지로 안 합침.
+-->
+<mapper namespace="com.hm.batch.rsvcharge.mapper.RsvChargeBatchMapper">
+
+    <!-- ============================================================
+         1. 지정일 배치 - RSV_CHRG_MTHD_GBCD = '02'
+         매일 새벽(예: 00:10) 실행. baseDt = 그날 날짜(TRUNC, 시분초 없음).
+         "다음 실행일"이 아니라 "오늘이 실행일인가"를 판단하므로 당일 포함.
+         ============================================================ -->
+    <select id="selectRsvChrgTargetBySchedule" parameterType="map"
+            resultType="com.hm.batch.rsvcharge.dto.RsvChargeTargetDto">
+        /* RsvChargeBatchMapper.selectRsvChrgTargetBySchedule - 지정일 예약충전 대상 수집 */
+        SELECT
+              d.MCUST_NO
+            , d.REQ_SEQ
+            , d.RSV_CHRG_PRID_GBCD                 -- 01=매주 / 02=매월 (결과 확인용, 실제 분기는 WHERE 에서 끝남)
+            , d.RSV_CHRG_DLU_GBCD                  -- 01~07 요일 / 08 말일
+            , d.RSV_BSIC_AMT_GBCD
+            , d.RSV_BSIC_AMT                       -- 예약기준금액 (지정일 방식에선 참고용, 실제 충전액은 ACNT_CHRG_AMT)
+            , d.ACNT_CHRG_AMT                      -- 계좌충전금액 (이번에 충전할 금액)
+            , d.PTY1_ACNT_SEQ
+            , a1.BILL_KEY                          AS PTY1_BILL_KEY
+            , a1.CUST_KEY                          AS PTY1_CUST_KEY
+            , a1.BANK_GBCD                         AS PTY1_BANK_GBCD
+            , a1.ACNT_NO                           AS PTY1_ACNT_NO
+            , d.PTY2_ACNT_SEQ
+            , a2.BILL_KEY                          AS PTY2_BILL_KEY
+            , a2.BANK_GBCD                         AS PTY2_BANK_GBCD
+            , a2.ACNT_NO                           AS PTY2_ACNT_NO
+        FROM
+              MMALL.AP_CUST_RSV_CHRG_REQ_DTL d
+        LEFT JOIN MMALL.AP_CUST_CHRG_ACNT_MNG a1
+               ON a1.MCUST_NO = d.MCUST_NO AND a1.ACNT_SEQ = d.PTY1_ACNT_SEQ
+        LEFT JOIN MMALL.AP_CUST_CHRG_ACNT_MNG a2
+               ON a2.MCUST_NO = d.MCUST_NO AND a2.ACNT_SEQ = d.PTY2_ACNT_SEQ
+        WHERE
+              (d.DEL_YN IS NULL OR d.DEL_YN != 'Y')      -- 삭제(해제)된 예약충전 제외
+          AND d.RSV_CHRG_MTHD_GBCD = '02'                 -- 지정일 방식만. 금액부족(01)은 별도 쿼리(아래)
+          AND (
+                <!-- (A) 매주 + 요일 : baseDt 의 요일이 그 코드와 같으면 대상.
+                     요일코드(01=일~07=토)는 CM_CD_MST 기준, ISO 요일과 시작점이 달라 변환 필요.
+                     MOD(TRUNC(baseDt) - 기준일(일요일), 7) + 1 로 계산 - NLS(서버/세션 언어) 설정에
+                     영향받지 않는 결정적 방식이라 TO_CHAR(baseDt,'D') 대신 이걸 씀. -->
+                (
+                      d.RSV_CHRG_PRID_GBCD = '01'
+                  AND d.RSV_CHRG_DLU_GBCD BETWEEN '01' AND '07'
+                  AND TO_NUMBER(d.RSV_CHRG_DLU_GBCD)
+                        = MOD(TRUNC(#{baseDt}) - DATE '1970-01-04', 7) + 1
+                )
+                OR
+                <!-- (B) 매월 + 말일 : baseDt 가 그 달의 마지막 날이면 대상.
+                     ※ 예약충전일구분(09=직접입력) 옵션은 폐지되어 더 이상 쿼리에서 다루지 않음.
+                        레거시로 09 데이터가 실제로 남아있는 게 확인됨(TEST0001/REQ_SEQ=3) -
+                        이 조건에 안 걸려서 자동 제외되고, 아래 무효조합 모니터링 쿼리에 잡힘. -->
+                (
+                      d.RSV_CHRG_PRID_GBCD = '02'
+                  AND d.RSV_CHRG_DLU_GBCD = '08'
+                  AND TRUNC(#{baseDt}) = TRUNC(LAST_DAY(#{baseDt}))
+                )
+              )
+          AND NOT EXISTS (
+                <!-- 오늘 이미 성공한 예약충전 이력이 있으면 제외 (중복 실행 방지).
+                     2026-09-30: HIS 테이블에 REQ_SEQ 컬럼이 추가되어 REQ_SEQ 단위로 정확히 체크 가능해짐
+                     (이전엔 MCUST_NO만으로 체크해서, 한 고객이 예약충전을 여러 건 가진 경우 오탐 가능성이 있었음). -->
+                SELECT 1
+                  FROM MMALL.AP_CUST_PNT_AUTO_CHRG_HIS h
+                 WHERE h.MCUST_NO = d.MCUST_NO
+                   AND h.REQ_SEQ = d.REQ_SEQ
+                   AND h.CHRG_TYPE_GBCD = '02'                      -- 02 = 예약충전
+                   AND h.PROC_RST_GBCD = '01'                       -- 01 = 성공
+                       AND SUBSTR(h.EXEC_DTM, 1, 8) = TO_CHAR(#{baseDt}, 'YYYYMMDD')
+          )
+        ORDER BY
+              d.MCUST_NO, d.REQ_SEQ
+    </select>
+
+    <!-- ============================================================
+         2. 금액부족 배치 - RSV_CHRG_MTHD_GBCD = '01'
+         cron 요일/일자와 무관. "현재 가용포인트(AVLB_PNT) < 예약기준금액(RSV_BSIC_AMT)" 인
+         고객만 대상. 이것도 날짜배치와 같은 주기(예: 매일 00:10)로 같이 돌리면 됨 - 다만
+         트리거 조건 자체가 잔액이라 별도 쿼리/별도 Step 으로 분리.
+
+         AP_CUST_PNT_INF 를 LEFT JOIN + NVL(...,0) 으로 처리함 (2026-09-29, 로컬 테스트 중 발견):
+         포인트 이력이 아예 없는(=한 번도 충전/사용한 적 없는) 신규 고객은 AP_CUST_PNT_INF 에
+         행 자체가 없을 수 있는데, 그런 고객은 사실상 가용포인트=0 이라 "금액부족" 조건에
+         당연히 해당돼야 한다. 처음에 INNER JOIN 으로 짰다가 로컬 테스트 데이터(TEST0001)로
+         돌려보니 이 케이스가 통째로 빠지는 걸 발견해서 LEFT JOIN 으로 고침.
+         ============================================================ -->
+    <select id="selectRsvChrgTargetByBalance" parameterType="map"
+            resultType="com.hm.batch.rsvcharge.dto.RsvChargeTargetDto">
+        /* RsvChargeBatchMapper.selectRsvChrgTargetByBalance - 금액부족 예약충전 대상 수집 */
+        SELECT
+              d.MCUST_NO
+            , d.REQ_SEQ
+            , d.RSV_BSIC_AMT_GBCD
+            , d.RSV_BSIC_AMT                       -- 예약기준금액 = "이 금액 미만이면 충전" 기준값
+            , d.ACNT_CHRG_AMT                       -- 계좌충전금액 (이번에 충전할 금액)
+            , NVL(p.AVLB_PNT, 0)                     AS AVLB_PNT   -- 현재 가용포인트 (없으면 0 취급)
+            , d.PTY1_ACNT_SEQ
+            , a1.BILL_KEY                           AS PTY1_BILL_KEY
+            , a1.CUST_KEY                           AS PTY1_CUST_KEY
+            , a1.BANK_GBCD                          AS PTY1_BANK_GBCD
+            , a1.ACNT_NO                            AS PTY1_ACNT_NO
+            , d.PTY2_ACNT_SEQ
+            , a2.BILL_KEY                           AS PTY2_BILL_KEY
+            , a2.BANK_GBCD                          AS PTY2_BANK_GBCD
+            , a2.ACNT_NO                            AS PTY2_ACNT_NO
+        FROM
+              MMALL.AP_CUST_RSV_CHRG_REQ_DTL d
+        LEFT JOIN MMALL.AP_CUST_PNT_INF p
+               ON p.MCUST_NO = d.MCUST_NO             -- 고객 포인트 현황 (가용포인트 조회용). 행 없을 수 있어 LEFT JOIN
+        LEFT JOIN MMALL.AP_CUST_CHRG_ACNT_MNG a1
+               ON a1.MCUST_NO = d.MCUST_NO AND a1.ACNT_SEQ = d.PTY1_ACNT_SEQ
+        LEFT JOIN MMALL.AP_CUST_CHRG_ACNT_MNG a2
+               ON a2.MCUST_NO = d.MCUST_NO AND a2.ACNT_SEQ = d.PTY2_ACNT_SEQ
+        WHERE
+              (d.DEL_YN IS NULL OR d.DEL_YN != 'Y')  -- 삭제(해제)된 예약충전 제외
+          AND d.RSV_CHRG_MTHD_GBCD = '01'             -- 금액부족 방식만. 지정일(02)은 위 쿼리에서
+          AND NVL(p.AVLB_PNT, 0) &lt; d.RSV_BSIC_AMT  -- ★핵심 조건: 가용포인트가 기준금액 미만 (TODO: AVLB_PNT 가 맞는 잔액 컬럼인지 회사 확인 필요)
+          AND NOT EXISTS (
+                <!-- 오늘 이미 성공한 예약충전 이력이 있으면 제외 (지정일 배치와 동일 조건, REQ_SEQ 단위 체크) -->
+                SELECT 1
+                  FROM MMALL.AP_CUST_PNT_AUTO_CHRG_HIS h
+                 WHERE h.MCUST_NO = d.MCUST_NO
+                   AND h.REQ_SEQ = d.REQ_SEQ
+                   AND h.CHRG_TYPE_GBCD = '02'
+                   AND h.PROC_RST_GBCD = '01'
+                   AND SUBSTR(h.EXEC_DTM, 1, 8) = TO_CHAR(#{baseDt}, 'YYYYMMDD')
+          )
+        ORDER BY
+              d.MCUST_NO, d.REQ_SEQ
+    </select>
+
+    <!-- ============================================================
+         3. (모니터링용) 무효 조합 데이터 탐지 - 지정일(02) 인데 유효 조합이 아닌 것.
+         배치 본체가 아니라, 배치 Tasklet 시작 시 이 쿼리로 미리 조회해서
+         있으면 logger.warn(...) 으로 로그 파일에만 남기고 그냥 스킵.
+         (RSV_CHRG_DLU_GBCD='09' 직접입력이 폐지됐는데 레거시로 남아있는 행도 여기 걸림 -
+          로컬 테스트 데이터에 실제로 1건 있음: TEST0001 / REQ_SEQ=3)
+         ============================================================ -->
+    <select id="selectInvalidScheduleCombos" parameterType="map" resultType="map">
+        /* RsvChargeBatchMapper.selectInvalidScheduleCombos - 무효 주기/일 조합 모니터링 */
+        SELECT
+              d.MCUST_NO
+            , d.REQ_SEQ
+            , d.RSV_CHRG_PRID_GBCD
+            , d.RSV_CHRG_DLU_GBCD
+            , d.RSV_CHRG_DLU
+        FROM
+              MMALL.AP_CUST_RSV_CHRG_REQ_DTL d
+        WHERE
+              (d.DEL_YN IS NULL OR d.DEL_YN != 'Y')
+          AND d.RSV_CHRG_MTHD_GBCD = '02'
+          AND NOT (
+                    (d.RSV_CHRG_PRID_GBCD = '01' AND d.RSV_CHRG_DLU_GBCD BETWEEN '01' AND '07') -- 매주+요일
+                 OR (d.RSV_CHRG_PRID_GBCD = '02' AND d.RSV_CHRG_DLU_GBCD = '08')                 -- 매월+말일
+              )
+    </select>
+
+    <!-- ============================================================
+         4. 토스 결제 요청용 고객 표시정보 조회 (2026-09-30 추가)
+         자동충전(java-goods-legacy)은 요청 DTO(customerEmail/customerName)를 그대로 쓰지만,
+         배치는 요청자가 없으므로 CU_CUST_INF에서 직접 조회해서 채운다.
+         ============================================================ -->
+    <select id="selectCustInfo" parameterType="String" resultType="com.hm.batch.rsvcharge.dto.CustInfoDto">
+        /* RsvChargeBatchMapper.selectCustInfo - 결제요청용 고객명/이메일 조회 */
+        SELECT
+              CUST_NM
+            , EMAIL_ADDR
+        FROM
+              MMALL.CU_CUST_INF
+        WHERE
+              MCUST_NO = #{mcustNo}
+    </select>
+
+    <!-- ============================================================
+         5. 배치 결제 이력 등록 (2026-09-30 추가)
+         java-goods-legacy PEAAutoChargeMapper.insertPntAutoChrgHis 와 동일 테이블/채번 방식.
+         CHRG_TYPE_GBCD는 항상 '02'(예약), TRAN_TYPE_GBCD는 호출부(chargeOne)에서 10(적립)만 사용
+         (취소 흐름은 이 배치에 없음). REQ_SEQ를 반드시 채워서 위 수집 쿼리의 중복실행 방지에 쓴다.
+         ============================================================ -->
+    <insert id="insertRsvChrgHis" parameterType="com.hm.batch.rsvcharge.dto.RsvChrgHisInsertDto">
+        /* RsvChargeBatchMapper.insertRsvChrgHis */
+        INSERT INTO MMALL.AP_CUST_PNT_AUTO_CHRG_HIS (
+            LOG_ID
+          , EXEC_DTM
+          , MCUST_NO
+          , TRAN_TYPE_GBCD
+          , REQ_SEQ
+          , ORD_ID
+          , PAY_KEY
+          , CHRG_TYPE_GBCD
+          , RSV_CHRG_MTHD_GBCD
+          , RSV_CHRG_PRD_GBCD
+          , RSV_CHRG_DLU_GBCD
+          , RSV_BSIC_AMT_GBCD
+          , ACNT_CHRG_AMT
+          , REAL_CHRG_AMT
+          , ACNT_SEQ
+          , BANK_GBCD
+          , ACNT_NO
+          , PROC_RST_GBCD
+          , ERR_CD
+          , ERR_MSG_CNTN
+          , BANK_ACNT_NM
+        ) VALUES (
+            (SELECT NVL(MAX(LOG_ID), 0) + 1 FROM MMALL.AP_CUST_PNT_AUTO_CHRG_HIS)
+          , TO_CHAR(SYSDATE, 'YYYYMMDDHH24MISS')
+          , #{mcustNo}
+          , #{tranTypeGbcd, jdbcType=VARCHAR}
+          , #{reqSeq, jdbcType=NUMERIC}
+          , #{orderId, jdbcType=VARCHAR}
+          , #{paymentKey, jdbcType=VARCHAR}
+          , '02'
+          , #{rsvChrgMthdGbcd, jdbcType=VARCHAR}
+          , #{rsvChrgPrdGbcd, jdbcType=VARCHAR}
+          , #{rsvChrgDluGbcd, jdbcType=VARCHAR}
+          , #{rsvBsicAmtGbcd, jdbcType=VARCHAR}
+          , #{acntChrgAmt, jdbcType=NUMERIC}
+          , #{realChrgAmt, jdbcType=NUMERIC}
+          , #{acntSeq, jdbcType=NUMERIC}
+          , #{bankGbcd, jdbcType=VARCHAR}
+          , #{acntNo, jdbcType=VARCHAR}
+          , #{procRstGbcd}
+          , #{errCd, jdbcType=VARCHAR}
+          , #{errMsgCntn, jdbcType=VARCHAR}
+          , #{bankAcntNm, jdbcType=VARCHAR}
+        )
+    </insert>
+
+</mapper>

@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+    "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<!-- 배치 Job 마스터. 테이블: BATCH_JOB_INFO (hmbatch 자체 스키마) -->
+<mapper namespace="com.hm.batch.job.mapper.BatchJobInfoMapper">
+
+    <select id="existsJobName" parameterType="string" resultType="boolean">
+        SELECT CASE WHEN COUNT(*) > 0 THEN 1 ELSE 0 END
+        FROM BATCH_JOB_INFO
+        WHERE JOB_NAME = #{jobName}
+    </select>
+
+    <insert id="insert" parameterType="com.hm.batch.job.dto.BatchJobInfoDto">
+        <selectKey keyProperty="jobId" order="BEFORE" resultType="long">
+            SELECT BATCH_JOB_INFO_SEQ.NEXTVAL FROM DUAL
+        </selectKey>
+        INSERT INTO BATCH_JOB_INFO (JOB_ID, JOB_NAME, BATCH_NAME, REG_DTM)
+        VALUES (#{jobId}, #{jobName}, #{batchName, jdbcType=VARCHAR}, SYSTIMESTAMP)
+    </insert>
+
+    <select id="selectByJobName" parameterType="string" resultType="com.hm.batch.job.dto.BatchJobInfoDto">
+        SELECT JOB_ID, JOB_NAME, BATCH_NAME
+        FROM BATCH_JOB_INFO
+        WHERE JOB_NAME = #{jobName}
+    </select>
+
+    <select id="selectAll" resultType="com.hm.batch.job.dto.BatchJobInfoDto">
+        SELECT JOB_ID, JOB_NAME, BATCH_NAME
+        FROM BATCH_JOB_INFO
+        ORDER BY JOB_ID
+    </select>
+
+</mapper>

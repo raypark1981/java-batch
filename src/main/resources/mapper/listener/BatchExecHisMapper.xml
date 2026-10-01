@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+    "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<!-- 배치 실행이력. 테이블: BATCH_EXEC_HIS (hmbatch 자체 스키마) -->
+<mapper namespace="com.hm.batch.listener.mapper.BatchExecHisMapper">
+
+    <insert id="insertStart">
+        INSERT INTO BATCH_EXEC_HIS (
+            EXEC_ID, SPRING_JOB_EXECUTION_ID, JOB_NAME, STATUS, EXEC_TYPE, START_DTM
+        ) VALUES (
+            BATCH_EXEC_HIS_SEQ.NEXTVAL, #{springJobExecutionId}, #{jobName}, 'RUNNING', #{execType}, SYSTIMESTAMP
+        )
+    </insert>
+
+    <update id="updateFinish">
+        <!-- errorMsg 는 성공 시 null 로 들어옴 - Oracle 드라이버가 null String 의 JDBC 타입을
+             못 정해서 jdbcType 명시 필요 (안 하면 "부적합한 열 유형: 1111" 로 afterJob 에서 터짐) -->
+        UPDATE BATCH_EXEC_HIS
+        SET STATUS     = #{status}
+          , END_DTM    = SYSTIMESTAMP
+          , ELAPSED_MS = #{elapsedMs}
+          , ERROR_MSG  = #{errorMsg, jdbcType=VARCHAR}
+        WHERE SPRING_JOB_EXECUTION_ID = #{springJobExecutionId}
+    </update>
+
+</mapper>

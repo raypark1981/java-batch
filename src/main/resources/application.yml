@@ -1,0 +1,49 @@
+spring:
+  application:
+    name: hmbatch
+  batch:
+    job:
+      enabled: false  # 앱 시작 시 Job Bean 자동실행 금지. Quartz 스케줄/수동 실행 API로만 트리거
+    jdbc:
+      # Spring Batch 는 JobInstance 중복 생성을 막으려고 기본 isolation 이 SERIALIZABLE 인데,
+      # 오라클에서는 이게 ORA-08177(can't serialize access) 로 자주 터진다.
+      # READ_COMMITTED 로 낮춘다. (실무 오라클 배치의 표준 설정)
+      isolation-level-for-create: READ_COMMITTED
+
+  # Quartz 는 Spring Boot 설정이므로 spring 하위에 둔다 (spring.quartz.*).
+  # TODO 미확인: 원본 캡처가 흐려 최상위 quartz: 로 옮겨적었으나, Spring Boot starter-quartz 는
+  #              spring.quartz.* 로만 읽으므로 여기로 정정함. 실제 회사 소스에서 위치 재확인 필요.
+  quartz:
+    scheduler-name: QuartzScheduler
+    job-store-type: jdbc
+    jdbc:
+      initialize-schema: never  # QRTZ_ 테이블은 스프링이 만들지 않음. DBA가 미리 생성해둔 스키마 사용
+    properties:
+      org.quartz.scheduler.instanceName: quartzScheduler
+      org.quartz.jobStore.driverDelegateClass: org.quartz.impl.jdbcjobstore.oracle.OracleDelegate
+      org.quartz.jobStore.tablePrefix: QRTZ_
+      org.quartz.jobStore.isClustered: false
+      org.quartz.jobStore.useProperties: false
+      org.quartz.threadPool.threadCount: 10
+      # job-store-type: jdbc 이면 Spring Boot 가 DataSource 를 Quartz 에 자동 연결
+      # (LocalDataSourceJobStore). 아래 두 줄은 "순수 Quartz" 수동 연동 방식용 설정으로,
+      # QuartzConnectionProvider.java 가 이걸 근거로 만들어졌으나 현재 경로에선 Spring 자동연결에
+      # 밀려 사용되지 않는다. 실제 회사 소스가 수동 방식인지 확인되면 job-store-type 을 빼고 되살릴 것.
+      # org.quartz.jobStore.class: org.quartz.impl.jdbcjobstore.JobStoreTX
+      # org.quartz.jobStore.dataSource: springDataSource
+      # org.quartz.dataSource.springDataSource.connectionProvider.class: com.hm.batch.config.QuartzConnectionProvider
+
+mybatis:
+  mapper-locations: classpath:mapper/**/*.xml
+  type-aliases-package: com.hm.batch.**.dto
+  configuration:
+    map-underscore-to-camel-case: true
+
+server:
+  port: 8081
+
+logging:
+  file:
+    name: /logs/hmbatch/hmbatch.log
+  level:
+    com.hm.batch: info  # TODO 미확인: 캡처가 흐려서 정확한 패키지 경로(mapper 하위 등) 재확인 필요

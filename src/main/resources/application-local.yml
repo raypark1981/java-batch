@@ -1,0 +1,27 @@
+## 로컬 개발 전용 프로파일.
+## 실행 시 spring.profiles.active=local 로 활성화한다. (IntelliJ 실행 구성 > 활성 프로파일: local)
+##
+## 실제 회사 hmbatch는 환경별(application-dev.yml / application-prod.yml 등)로 DataSource를 분리해서 관리하는 것으로 추정.
+## 여기서는 java-goods-legacy가 쓰는 로컬 오라클 컨테이너(mmall-oracle)에 hmbatch 전용 스키마를 붙여서 재현.
+##
+## 사전 준비(이미 1회 수행됨):
+##   - Docker 컨테이너 mmall-oracle (gvenzl/oracle-xe:21-slim), 포트 1521, PDB=XEPDB1
+##   - 오라클 계정: hmbatch / hmbatch123  (SYS로 CREATE USER + GRANT CONNECT,RESOURCE + QUOTA)
+##   - BATCH_* 테이블: spring-batch-core 의 schema-oracle10g.sql 수동 실행
+##   - QRTZ_*  테이블: quartz 의 tables_oracle.sql 수동 실행
+##   => application.yml 의 initialize-schema: never 방침(= DBA가 미리 생성)을 로컬에서도 동일하게 유지
+
+spring:
+  datasource:
+    url: jdbc:oracle:thin:@//localhost:1521/XEPDB1
+    username: hmbatch
+    password: hmbatch123
+    driver-class-name: oracle.jdbc.OracleDriver
+  batch:
+    jdbc:
+      initialize-schema: never   # BATCH_* 테이블은 위에서 수동 생성했으므로 스프링이 건드리지 않음
+
+# 운영 로그 경로(/logs/hmbatch)는 로컬 맥에 없으므로 프로젝트 폴더 밑으로 덮어씀
+logging:
+  file:
+    name: ./logs/hmbatch.log

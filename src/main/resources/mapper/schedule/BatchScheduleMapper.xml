@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+    "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<!--
+    스케줄 메타 테이블. 테이블: BATCH_SCHEDULE (hmbatch 자체 스키마)
+    BatchScheduleDto 의 paramMap / pendingReq* 필드는 DB 컬럼이 아니므로 여기서 다루지 않음
+    (paramMap 은 Quartz JobDataMap 으로만 전달, pendingReq* 는 결재 워크플로 조인용 - 아직 미구현)
+-->
+<mapper namespace="com.hm.batch.schedule.mapper.BatchScheduleMapper">
+
+    <select id="existsScheduleName" parameterType="string" resultType="boolean">
+        SELECT CASE WHEN COUNT(*) > 0 THEN 1 ELSE 0 END
+        FROM BATCH_SCHEDULE
+        WHERE SCHEDULE_NAME = #{scheduleName}
+    </select>
+
+    <insert id="insert" parameterType="com.hm.batch.schedule.dto.BatchScheduleDto">
+        <selectKey keyProperty="scheduleId" order="BEFORE" resultType="long">
+            SELECT BATCH_SCHEDULE_SEQ.NEXTVAL FROM DUAL
+        </selectKey>
+        <!-- rgstId 등은 SchedulerController 가 세션정보 대신 임시값을 안 채워서 null 로 들어올 수
+             있음 - Oracle 드라이버가 null String 의 JDBC 타입을 못 정해서 jdbcType 명시 필요 -->
+        INSERT INTO BATCH_SCHEDULE (
+            SCHEDULE_ID, SCHEDULE_NAME, JOB_NAME, CRON_EXPRESSION, DESCRIPTION,
+            STATUS, RGST_ID, RGST_IP, REG_DTM
+        ) VALUES (
+            #{scheduleId}, #{scheduleName}, #{jobName}, #{cronExpression}, #{description, jdbcType=VARCHAR},
+            'ACTIVE', #{rgstId, jdbcType=VARCHAR}, #{rgstIp, jdbcType=VARCHAR}, SYSTIMESTAMP
+        )
+    </insert>
+
+    <update id="update" parameterType="com.hm.batch.schedule.dto.BatchScheduleDto">
+        UPDATE BATCH_SCHEDULE
+        SET CRON_EXPRESSION = #{cronExpression}
+          , DESCRIPTION     = #{description, jdbcType=VARCHAR}
+          , CHGP_ID         = #{chgpId, jdbcType=VARCHAR}
+          , CHGP_IP         = #{chgpIp, jdbcType=VARCHAR}
+          , CHG_DTM         = SYSTIMESTAMP
+        WHERE SCHEDULE_NAME = #{scheduleName}
+    </update>
+
+    <update id="updateStatus">
+        UPDATE BATCH_SCHEDULE
+        SET STATUS = #{status}, CHG_DTM = SYSTIMESTAMP
+        WHERE SCHEDULE_NAME = #{scheduleName}
+    </update>
+
+    <!-- REG_DTM/CHG_DTM 은 테이블엔 TIMESTAMP 로 저장하지만 DTO 필드는 String(regDtm/chgDtm) 이라
+         TO_CHAR 로 변환해서 내려줌 (다른 재현 테이블들의 VARCHAR2(14) yyyyMMddHHmmss 관례와 맞춤) -->
+    <sql id="scheduleColumns">
+        SCHEDULE_ID, SCHEDULE_NAME, JOB_NAME, CRON_EXPRESSION, DESCRIPTION, STATUS,
+        RGST_ID, RGST_IP, TO_CHAR(REG_DTM, 'YYYYMMDDHH24MISS') AS REG_DTM,
+        CHGP_ID, CHGP_IP, TO_CHAR(CHG_DTM, 'YYYYMMDDHH24MISS') AS CHG_DTM
+    </sql>
+
+    <select id="selectAll" resultType="com.hm.batch.schedule.dto.BatchScheduleDto">
+        SELECT <include refid="scheduleColumns"/>
+        FROM BATCH_SCHEDULE
+        ORDER BY SCHEDULE_ID
+    </select>
+
+    <select id="selectByJobName" parameterType="string" resultType="com.hm.batch.schedule.dto.BatchScheduleDto">
+        SELECT <include refid="scheduleColumns"/>
+        FROM BATCH_SCHEDULE
+        WHERE JOB_NAME = #{jobName}
+        ORDER BY SCHEDULE_ID
+    </select>
+
+    <select id="selectByScheduleName" parameterType="string" resultType="com.hm.batch.schedule.dto.BatchScheduleDto">
+        SELECT <include refid="scheduleColumns"/>
+        FROM BATCH_SCHEDULE
+        WHERE SCHEDULE_NAME = #{scheduleName}
+    </select>
+
+</mapper>

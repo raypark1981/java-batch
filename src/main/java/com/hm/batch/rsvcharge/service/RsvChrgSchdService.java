@@ -1,0 +1,149 @@
+package com.hm.batch.rsvcharge.service;
+
+import com.hm.batch.rsvcharge.dto.CustInfoDto;
+import com.hm.batch.rsvcharge.dto.RsvChargeTargetDto;
+import com.hm.batch.rsvcharge.dto.RsvChrgHisInsertDto;
+import com.hm.batch.rsvcharge.exception.AutoChargeException;
+import com.hm.batch.rsvcharge.mapper.RsvChargeBatchMapper;
+import org.json.simple.JSONObject;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Service;
+
+import java.time.LocalDate;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * 지정일(RSV_CHRG_MTHD_GBCD='02') 예약충전 배치의 비즈니스 로직.
+ * 캡처된 실제 구조(BatADBDelExpyVdoService 참고)를 따라 Tasklet 에서 로직을 분리한 것 -
+ * Tasklet은 이 서비스 메서드 하나만 호출한다.
+ *
+ * 2026-09-30 재정렬: 결제 호출부를 java-goods-legacy 의
+ * PEAAutoChargeServiceImpl.requestAutoCharge() 와 **이름/구조를 최대한 똑같이** 맞춤.
+ * 2026-10-01: 토스 결제/NICE 충전 호출부(postJson 등)는 RsvChrgBalService 와 완전히 동일해서
+ * TossPaymentClient 로 분리함 (rsvcharge 는 캡처 영역이 아니라 직접 설계한 배치라 중복 제거 가능).
+ *
+ * 근거: docs/예약충전-배치-실행가이드.md
+ */
+@Service
+public class RsvChrgSchdService {
+
+    private static final Logger log = LoggerFactory.getLogger(RsvChrgSchdService.class);
+
+    // 문서(공통코드.md) 근거
+    private static final String RSV_CHRG_MTHD_SCHD = "02"; // 예약충전방법구분코드: 지정일
+    private static final String TRAN_TYPE_CHRG     = "10"; // 거래유형구분코드: 적립(충전)
+    private static final String PROC_RST_SUCCESS   = "01"; // 처리결과구분코드: 성공
+    private static final String PROC_RST_FAIL      = "02"; // 처리결과구분코드: 실패
+
+    @Autowired
+    private RsvChargeBatchMapper rsvChargeBatchMapper;
+
+    @Autowired
+    private TossPaymentClient tossPaymentClient;
+
+    public void processRsvChrgSchdBatch() {
+        processRsvChrgSchdBatch(LocalDate.now());
+    }
+
+    /** baseDt 를 명시적으로 넘기고 싶을 때 (테스트/재실행용) */
+    public void processRsvChrgSchdBatch(LocalDate baseDt) {
+        Map<String, Object> params = new HashMap<>();
+        params.put("baseDt", baseDt);
+
+        // 무효 조합(지정일인데 유효 주기/일 조합이 아닌 것) 모니터링 - 로그만 남기고 스킵
+        List<Map<String, Object>> invalid = rsvChargeBatchMapper.selectInvalidScheduleCombos(params);
+        for (Map<String, Object> row : invalid) {
+            log.warn(">>> [예약충전-무효조합] 실행 대상에서 제외됨: {}", row);
+        }
+
+        List<RsvChargeTargetDto> targets = rsvChargeBatchMapper.selectRsvChrgTargetBySchedule(params);
+        log.info(">>> [지정일 예약충전] baseDt={}, 대상 {}건", baseDt, targets.size());
+
+        for (RsvChargeTargetDto t : targets) {
+            chargeOne(t);
+        }
+    }
+
+    /**
+     * 대상 1건 결제. PEAAutoChargeServiceImpl.requestAutoCharge() 와 동일 순서:
+     * 빌링키 확인 → 토스 결제 → NICE 포인트 충전 → (NICE 실패 시 토스 결제 취소) → 이력 등록.
+     * 자동충전과 다른 점: 충전금액을 산정(PEAAutoChargeUtil.calculateChargeAmount)하지 않고
+     * 등록 시점에 고정된 ACNT_CHRG_AMT 를 그대로 쓴다. 1순위 계좌만 시도(2순위 재시도 없음).
+     */
+    private void chargeOne(RsvChargeTargetDto t) {
+        if (t.getPty1BillKey() == null || t.getPty1BillKey().isEmpty()) {
+            log.warn("  - [지정일 충전 스킵] 1순위 계좌 빌링키 없음 - mcustNo={}, reqSeq={}", t.getMcustNo(), t.getReqSeq());
+            insertAutoChrgHis(t, null, 0, PROC_RST_FAIL, "NO_BILLKEY", "1순위 계좌 빌링키가 없습니다.");
+            return;
+        }
+
+        int chargeAmt = t.getAcntChrgAmt(); // 자동충전과 달리 부족액 산정 없이 등록된 금액 그대로 사용
+
+        CustInfoDto custInfo = rsvChargeBatchMapper.selectCustInfo(t.getMcustNo());
+        String customerEmail = custInfo == null ? null : custInfo.getEmailAddr();
+        String customerName = custInfo == null ? null : custInfo.getCustNm();
+
+        JSONObject tossPayment;
+        try {
+            tossPayment = tossPaymentClient.requestTossBillingPayment(t.getPty1BillKey(), t.getPty1CustKey(), chargeAmt,
+                    tossPaymentClient.makeOrderId(t), "예약충전", customerEmail, customerName);
+        } catch (Exception e) {
+            String errCd = e instanceof AutoChargeException ? ((AutoChargeException) e).getErrCd() : "BILLING_FAILED";
+            log.warn("  - [지정일 충전 실패] mcustNo={}, reqSeq={}, pty1AcntSeq={}, amount={}, 사유={}",
+                    t.getMcustNo(), t.getReqSeq(), t.getPty1AcntSeq(), chargeAmt, e.getMessage());
+            insertAutoChrgHis(t, null, chargeAmt, PROC_RST_FAIL, errCd, e.getMessage());
+            return;
+        }
+
+        String paymentKey = (String) tossPayment.get("paymentKey");
+        Object totalAmountObj = tossPayment.get("totalAmount");
+        int realChrgAmt = totalAmountObj == null ? chargeAmt : ((Number) totalAmountObj).intValue();
+
+        boolean niceSuccess = tossPaymentClient.requestNiceCharge(t.getMcustNo(), realChrgAmt);
+        if (!niceSuccess) {
+            String errMsg = "NICE 포인트 충전 실패";
+            try {
+                tossPaymentClient.requestTossPaymentCancel(paymentKey, "NICE 포인트 충전 실패로 인한 자동 취소");
+            } catch (Exception cancelEx) {
+                log.error("NICE 충전 실패 후 토스 결제 취소도 실패 - paymentKey: {}", paymentKey, cancelEx);
+                errMsg = "NICE 포인트 충전 실패, 토스 결제 취소도 실패: " + cancelEx.getMessage();
+            }
+            insertAutoChrgHis(t, paymentKey, realChrgAmt, PROC_RST_FAIL, "NICE_FAIL", errMsg);
+            return;
+        }
+
+        log.info("  - [지정일 충전 성공] mcustNo={}, reqSeq={}, pty1AcntSeq={}, amount={}, paymentKey={}",
+                t.getMcustNo(), t.getReqSeq(), t.getPty1AcntSeq(), realChrgAmt, paymentKey);
+        insertAutoChrgHis(t, paymentKey, realChrgAmt, PROC_RST_SUCCESS, null, null);
+    }
+
+    /** 배치 결제 이력(AP_CUST_PNT_AUTO_CHRG_HIS) 등록. PEAAutoChargeServiceImpl.insertAutoChrgHis() 대응. */
+    private void insertAutoChrgHis(RsvChargeTargetDto t, String paymentKey,
+                                   int realChrgAmt, String procRstGbcd, String errCd, String errMsgCntn) {
+        RsvChrgHisInsertDto his = new RsvChrgHisInsertDto();
+        his.setMcustNo(t.getMcustNo());
+        his.setTranTypeGbcd(TRAN_TYPE_CHRG);
+        his.setReqSeq(t.getReqSeq());
+        his.setPaymentKey(paymentKey);
+        his.setRsvChrgMthdGbcd(RSV_CHRG_MTHD_SCHD);
+        his.setRsvChrgPrdGbcd(t.getRsvChrgPridGbcd());
+        his.setRsvChrgDluGbcd(t.getRsvChrgDluGbcd());
+        his.setRsvBsicAmtGbcd(t.getRsvBsicAmtGbcd());
+        his.setAcntChrgAmt(t.getAcntChrgAmt());
+        his.setRealChrgAmt(PROC_RST_SUCCESS.equals(procRstGbcd) ? realChrgAmt : 0);
+        his.setAcntSeq(t.getPty1AcntSeq());
+        his.setBankGbcd(t.getPty1BankGbcd());
+        his.setAcntNo(t.getPty1AcntNo());
+        his.setProcRstGbcd(procRstGbcd);
+        // ERR_CD 컬럼이 VARCHAR2(10) 이라 "BILLING_FAILED"(14자) 같은 실제 코드 문자열도 넘칠 수 있음
+        // (ORA-12899 로 로컬 테스트 중 실제로 확인됨) - PEAAutoChargeServiceImpl 이 errMsgCntn 에 이미 쓰던
+        // truncate() 패턴을 errCd 에도 그대로 적용해서 방어.
+        his.setErrCd(tossPaymentClient.truncate(errCd, 10));
+        his.setErrMsgCntn(tossPaymentClient.truncate(errMsgCntn, 300));
+        rsvChargeBatchMapper.insertRsvChrgHis(his);
+    }
+}
