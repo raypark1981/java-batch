@@ -89,18 +89,41 @@
                       = EXTRACT(DAY FROM #{baseDt})
                 )
               )
-          AND NOT EXISTS (
-                <!-- 오늘 이미 성공한 예약충전 이력이 있으면 제외 (중복 실행 방지).
+          AND (
+                <!-- 중복 실행 방지 - 주기별로 기준이 다름 (2026-10-07 분리).
                      2026-09-30: HIS 테이블에 REQ_SEQ 컬럼이 추가되어 REQ_SEQ 단위로 정확히 체크 가능해짐
                      (이전엔 MCUST_NO만으로 체크해서, 한 고객이 예약충전을 여러 건 가진 경우 오탐 가능성이 있었음). -->
-                SELECT 1
-                  FROM MMALL.AP_CUST_PNT_AUTO_CHRG_HIS h
-                 WHERE h.MCUST_NO = d.MCUST_NO
-                   AND h.REQ_SEQ = d.REQ_SEQ
-                   AND h.CHRG_TYPE_GBCD = '02'                      -- 02 = 예약충전
-                   AND h.PROC_RST_GBCD = '01'                       -- 01 = 성공
-                       AND SUBSTR(h.EXEC_DTM, 1, 8) = TO_CHAR(#{baseDt}, 'YYYYMMDD')
-          )
+                <!-- (A) 매주 : 같은 예약건(REQ_SEQ)이 오늘 이미 성공했으면 제외 (날 단위) -->
+                (
+                      d.RSV_CHRG_PRID_GBCD = '01'
+                  AND NOT EXISTS (
+                        SELECT 1
+                          FROM MMALL.AP_CUST_PNT_AUTO_CHRG_HIS h
+                         WHERE h.MCUST_NO = d.MCUST_NO
+                           AND h.REQ_SEQ = d.REQ_SEQ
+                           AND h.CHRG_TYPE_GBCD = '02'                      -- 02 = 예약충전
+                           AND h.PROC_RST_GBCD = '01'                       -- 01 = 성공
+                           AND SUBSTR(h.EXEC_DTM, 1, 8) = TO_CHAR(#{baseDt}, 'YYYYMMDD')
+                  )
+                )
+                OR
+                <!-- (B) 매월 : 이 고객이 이번 달에 매월 지정일 충전을 한 번이라도 성공했으면 제외 (월 단위, REQ_SEQ 무관).
+                     매월은 등록 시 고객당 1건으로 막혀 있으므로(java-goods-legacy selectRsvChrgDupCnt) 고객 기준으로 봄.
+                     → 월중 충전일 변경(5일→20일), 해제 후 재등록, 같은 달 안에서 baseDt 지정 재실행으로 인한 중복 결제를 막음. -->
+                (
+                      d.RSV_CHRG_PRID_GBCD = '02'
+                  AND NOT EXISTS (
+                        SELECT 1
+                          FROM MMALL.AP_CUST_PNT_AUTO_CHRG_HIS h
+                         WHERE h.MCUST_NO = d.MCUST_NO
+                           AND h.CHRG_TYPE_GBCD = '02'                      -- 02 = 예약충전
+                           AND h.RSV_CHRG_MTHD_GBCD = '02'                  -- 지정일
+                           AND h.RSV_CHRG_PRD_GBCD = '02'                   -- 매월 (HIS 쪽 컬럼명은 PRD)
+                           AND h.PROC_RST_GBCD = '01'                       -- 01 = 성공
+                           AND SUBSTR(h.EXEC_DTM, 1, 6) = TO_CHAR(#{baseDt}, 'YYYYMM')
+                  )
+                )
+              )
         ORDER BY
               d.MCUST_NO, d.REQ_SEQ
     </select>
