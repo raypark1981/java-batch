@@ -72,7 +72,7 @@ public class RsvChrgSchdService {
      * 대상 1건 결제. PEAAutoChargeServiceImpl.requestAutoCharge() 와 동일 순서:
      * 빌링키 확인 → 토스 결제 → NICE 포인트 충전 → (NICE 실패 시 토스 결제 취소) → 이력 등록.
      * 자동충전과 다른 점: 충전금액을 산정(PEAAutoChargeUtil.calculateChargeAmount)하지 않고
-     * 등록 시점에 고정된 ACNT_CHRG_AMT 를 그대로 쓴다. 1순위 계좌만 시도(2순위 재시도 없음).
+     * 등록 시점에 고정된 RSV_CHRG_AMT 를 그대로 쓴다. 1순위 계좌만 시도(2순위 재시도 없음).
      */
     private void chargeOne(RsvChargeTargetDto t) {
         if (t.getPty1BillKey() == null || t.getPty1BillKey().isEmpty()) {
@@ -81,7 +81,7 @@ public class RsvChrgSchdService {
             return;
         }
 
-        int chargeAmt = t.getAcntChrgAmt(); // 자동충전과 달리 부족액 산정 없이 등록된 금액 그대로 사용
+        int chargeAmt = t.getRsvChrgAmt(); // 자동충전과 달리 부족액 산정 없이 등록된 금액 그대로 사용
 
         CustInfoDto custInfo = rsvChargeBatchMapper.selectCustInfo(t.getMcustNo());
         String customerEmail = custInfo == null ? null : custInfo.getEmailAddr();
@@ -133,7 +133,7 @@ public class RsvChrgSchdService {
         his.setRsvChrgPrdGbcd(t.getRsvChrgPridGbcd());
         his.setRsvChrgDluGbcd(t.getRsvChrgDluGbcd());
         his.setRsvBsicAmtGbcd(t.getRsvBsicAmtGbcd());
-        his.setAcntChrgAmt(t.getAcntChrgAmt());
+        his.setAcntChrgAmt(t.getRsvChrgAmt());
         his.setRealChrgAmt(PROC_RST_SUCCESS.equals(procRstGbcd) ? realChrgAmt : 0);
         his.setAcntSeq(t.getPty1AcntSeq());
         his.setBankGbcd(t.getPty1BankGbcd());

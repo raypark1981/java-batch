@@ -16,14 +16,15 @@ public class RsvChargeTargetDto {
 
     // 지정일 배치(selectRsvChrgTargetBySchedule) 에서만 채워짐
     private String rsvChrgPridGbcd;      // 01=매주 / 02=매월
-    private String rsvChrgDluGbcd;       // 01~07 요일 / 08 말일
+    private String rsvChrgDluGbcd;       // 01~07 요일 (매주 전용. 2026-10-07 08 말일 폐지)
+    private String rsvChrgDlu;           // 매월 충전일 '1'~'31' (그 달에 없는 날이면 말일에 실행)
 
     // 금액부족 배치(selectRsvChrgTargetByBalance) 에서만 채워짐
     private Integer avlbPnt;             // 현재 가용포인트 (없으면 0)
 
     private String rsvBsicAmtGbcd;       // 예약기준금액구분코드
     private Integer rsvBsicAmt;          // 예약기준금액 (금액부족 배치의 판단 기준값)
-    private Integer acntChrgAmt;         // 계좌충전금액 (실제 이번에 충전할 금액)
+    private Integer rsvChrgAmt;          // 예약충전금액 (실제 이번에 충전할 금액). 컬럼명 AP_CUST_RSV_CHRG_REQ_DTL.RSV_CHRG_AMT (2026-10-02 정정: ACNT_CHRG_AMT 아님)
 
     private Integer pty1AcntSeq;         // 1순위 계좌
     private String pty1BillKey;          // 1순위 계좌 토스 빌링키 (실제 결제 호출에 필요)

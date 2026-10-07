@@ -38,10 +38,11 @@
               d.MCUST_NO
             , d.REQ_SEQ
             , d.RSV_CHRG_PRID_GBCD                 -- 01=매주 / 02=매월 (결과 확인용, 실제 분기는 WHERE 에서 끝남)
-            , d.RSV_CHRG_DLU_GBCD                  -- 01~07 요일 / 08 말일
+            , d.RSV_CHRG_DLU_GBCD                  -- 01~07 요일 (매주 전용. 2026-10-07 부터 08 말일 폐지)
+            , d.RSV_CHRG_DLU                       -- 매월 충전일 '1'~'31' (매월 전용, 2026-10-07 추가)
             , d.RSV_BSIC_AMT_GBCD
-            , d.RSV_BSIC_AMT                       -- 예약기준금액 (지정일 방식에선 참고용, 실제 충전액은 ACNT_CHRG_AMT)
-            , d.ACNT_CHRG_AMT                      -- 계좌충전금액 (이번에 충전할 금액)
+            , d.RSV_BSIC_AMT                       -- 예약기준금액 (지정일 방식에선 참고용, 실제 충전액은 RSV_CHRG_AMT)
+            , d.RSV_CHRG_AMT                       -- 예약충전금액 (이번에 충전할 금액. 2026-10-02 정정: ACNT_CHRG_AMT 아님)
             , d.PTY1_ACNT_SEQ
             , a1.BILL_KEY                          AS PTY1_BILL_KEY
             , a1.CUST_KEY                          AS PTY1_CUST_KEY
@@ -72,14 +73,20 @@
                         = MOD(TRUNC(#{baseDt}) - DATE '1970-01-04', 7) + 1
                 )
                 OR
-                <!-- (B) 매월 + 말일 : baseDt 가 그 달의 마지막 날이면 대상.
-                     ※ 예약충전일구분(09=직접입력) 옵션은 폐지되어 더 이상 쿼리에서 다루지 않음.
-                        레거시로 09 데이터가 실제로 남아있는 게 확인됨(TEST0001/REQ_SEQ=3) -
-                        이 조건에 안 걸려서 자동 제외되고, 아래 무효조합 모니터링 쿼리에 잡힘. -->
+                <!-- (B) 매월 + 충전일(RSV_CHRG_DLU) : 2026-10-07 변경.
+                     RSV_CHRG_DLU_GBCD(08 말일)는 더 이상 안 씀 - DLU_GBCD 는 매주 요일 전용.
+                     매월은 RSV_CHRG_DLU 에 1~31 일자를 직접 저장하고, 그 달에 해당 일이 없으면
+                     그 달 말일에 실행: LEAST(입력일, 그 달 말일) = 오늘 일자.
+                       예) 31 입력 → 2월 평년 28일 / 윤년 29일, 30일까지인 달 30일, 31일까지인 달 31일
+                     윤년은 LAST_DAY 가 알아서 처리. 기존 '말일' 고객은 DLU='31' 로 이관하면 동일하게 동작.
+                     숫자 아닌 값이 1건이라도 있으면 ORA-01722 로 배치 전체가 죽으므로
+                     DEFAULT NULL ON CONVERSION ERROR(12.2+)로 막고, 그런 행은 3번 모니터링 쿼리에 잡힘. -->
                 (
                       d.RSV_CHRG_PRID_GBCD = '02'
-                  AND d.RSV_CHRG_DLU_GBCD = '08'
-                  AND TRUNC(#{baseDt}) = TRUNC(LAST_DAY(#{baseDt}))
+                  AND TO_NUMBER(d.RSV_CHRG_DLU DEFAULT NULL ON CONVERSION ERROR) BETWEEN 1 AND 31
+                  AND LEAST( TO_NUMBER(d.RSV_CHRG_DLU DEFAULT NULL ON CONVERSION ERROR)
+                           , EXTRACT(DAY FROM LAST_DAY(#{baseDt})) )
+                      = EXTRACT(DAY FROM #{baseDt})
                 )
               )
           AND NOT EXISTS (
@@ -118,7 +125,7 @@
             , d.REQ_SEQ
             , d.RSV_BSIC_AMT_GBCD
             , d.RSV_BSIC_AMT                       -- 예약기준금액 = "이 금액 미만이면 충전" 기준값
-            , d.ACNT_CHRG_AMT                       -- 계좌충전금액 (이번에 충전할 금액)
+            , d.RSV_CHRG_AMT                        -- 예약충전금액 (이번에 충전할 금액. 2026-10-02 정정: ACNT_CHRG_AMT 아님)
             , NVL(p.AVLB_PNT, 0)                     AS AVLB_PNT   -- 현재 가용포인트 (없으면 0 취급)
             , d.PTY1_ACNT_SEQ
             , a1.BILL_KEY                           AS PTY1_BILL_KEY
@@ -159,8 +166,8 @@
          3. (모니터링용) 무효 조합 데이터 탐지 - 지정일(02) 인데 유효 조합이 아닌 것.
          배치 본체가 아니라, 배치 Tasklet 시작 시 이 쿼리로 미리 조회해서
          있으면 logger.warn(...) 으로 로그 파일에만 남기고 그냥 스킵.
-         (RSV_CHRG_DLU_GBCD='09' 직접입력이 폐지됐는데 레거시로 남아있는 행도 여기 걸림 -
-          로컬 테스트 데이터에 실제로 1건 있음: TEST0001 / REQ_SEQ=3)
+         2026-10-07: 매월은 RSV_CHRG_DLU(1~31) 기준으로 변경. RSV_CHRG_DLU 가 비었거나 숫자가 아니거나
+         범위 밖인 매월 행(= 아직 DLU 이관 안 된 기존 '08 말일' 고객 포함)이 여기 걸림.
          ============================================================ -->
     <select id="selectInvalidScheduleCombos" parameterType="map" resultType="map">
         /* RsvChargeBatchMapper.selectInvalidScheduleCombos - 무효 주기/일 조합 모니터링 */
@@ -177,7 +184,8 @@
           AND d.RSV_CHRG_MTHD_GBCD = '02'
           AND NOT (
                     (d.RSV_CHRG_PRID_GBCD = '01' AND d.RSV_CHRG_DLU_GBCD BETWEEN '01' AND '07') -- 매주+요일
-                 OR (d.RSV_CHRG_PRID_GBCD = '02' AND d.RSV_CHRG_DLU_GBCD = '08')                 -- 매월+말일
+                 OR (d.RSV_CHRG_PRID_GBCD = '02'                                                  -- 매월+충전일(1~31) (2026-10-07 변경, 08 말일 폐지)
+                     AND TO_NUMBER(d.RSV_CHRG_DLU DEFAULT NULL ON CONVERSION ERROR) BETWEEN 1 AND 31)
               )
     </select>
 

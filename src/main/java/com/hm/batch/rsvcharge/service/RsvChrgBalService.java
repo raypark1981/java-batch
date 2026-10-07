@@ -68,7 +68,7 @@ public class RsvChrgBalService {
             return;
         }
 
-        int chargeAmt = t.getAcntChrgAmt();
+        int chargeAmt = t.getRsvChrgAmt();
 
         CustInfoDto custInfo = rsvChargeBatchMapper.selectCustInfo(t.getMcustNo());
         String customerEmail = custInfo == null ? null : custInfo.getEmailAddr();
@@ -117,7 +117,7 @@ public class RsvChrgBalService {
         his.setPaymentKey(paymentKey);
         his.setRsvChrgMthdGbcd(RSV_CHRG_MTHD_BAL);
         his.setRsvBsicAmtGbcd(t.getRsvBsicAmtGbcd());
-        his.setAcntChrgAmt(t.getAcntChrgAmt());
+        his.setAcntChrgAmt(t.getRsvChrgAmt());
         his.setRealChrgAmt(PROC_RST_SUCCESS.equals(procRstGbcd) ? realChrgAmt : 0);
         his.setAcntSeq(t.getPty1AcntSeq());
         his.setBankGbcd(t.getPty1BankGbcd());
