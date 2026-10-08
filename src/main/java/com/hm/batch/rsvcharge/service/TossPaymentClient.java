@@ -6,6 +6,8 @@ import org.json.simple.JSONObject;
 import org.json.simple.parser.JSONParser;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
 
 import java.net.URI;
@@ -30,14 +32,26 @@ public class TossPaymentClient {
 
     private static final Logger log = LoggerFactory.getLogger(TossPaymentClient.class);
 
-    private final String tossApiHost = "https://api.tosspayments.com";
+    private static final String TOSS_API_HOST_PROP   = "TOSS_BILLING.API_HOST";
+    private static final String TOSS_API_HOST_DEFAULT = "https://api.tosspayments.com";
     private static final String BILLING_PAYMENT_PATH = "/v1/billing/";
     private static final String PAYMENT_PATH         = "/v1/payments/";
-    private static final String TOSS_SECRET_KEY_ENV  = "TOSS_SECRET_KEY";
+    private static final String TOSS_SECRET_KEY_PROP = "TOSS_BILLING.SECRET_KEY";
 
     private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(15))
             .build();
+
+    @Autowired
+    private Environment env;
+
+    /**
+     * application-local.yml(또는 운영 환경변수/외부 설정파일)에서 읽음.
+     * 2026-10-02: secretKey 와 동일하게 소스에 하드코딩하지 않고 설정에서 불러오도록 변경.
+     */
+    private String tossApiHost() {
+        return env.getProperty(TOSS_API_HOST_PROP, TOSS_API_HOST_DEFAULT);
+    }
 
     public String makeOrderId(RsvChargeTargetDto t) {
         return "RSV_CHARGE_" + t.getMcustNo() + "_" + t.getReqSeq() + "_"
@@ -59,9 +73,9 @@ public class TossPaymentClient {
             throw new IllegalStateException("토스 customerKey가 없습니다.");
         }
 
-        String secretKey = System.getenv(TOSS_SECRET_KEY_ENV);
+        String secretKey = env.getProperty(TOSS_SECRET_KEY_PROP);
         if (secretKey == null || secretKey.isEmpty()) {
-            throw new IllegalStateException("토스 시크릿키 환경변수(" + TOSS_SECRET_KEY_ENV + ")가 설정되지 않았습니다.");
+            throw new IllegalStateException("토스 시크릿키 설정(" + TOSS_SECRET_KEY_PROP + ")가 설정되지 않았습니다.");
         }
 
         JSONObject requestBody = new JSONObject();
@@ -73,7 +87,7 @@ public class TossPaymentClient {
         requestBody.put("customerName", customerName);
 
         String encodedBillKey = URLEncoder.encode(billKey, StandardCharsets.UTF_8);
-        JSONObject responseBody = postJson(tossApiHost + BILLING_PAYMENT_PATH + encodedBillKey, secretKey, requestBody);
+        JSONObject responseBody = postJson(tossApiHost() + BILLING_PAYMENT_PATH + encodedBillKey, secretKey, requestBody);
 
         int statusCode = (Integer) responseBody.get("statusCode");
         if (statusCode != 200) {
@@ -87,16 +101,16 @@ public class TossPaymentClient {
 
     /** 토스 결제 취소 요청. PEAAutoChargeServiceImpl.requestTossPaymentCancel() 과 동일. */
     public JSONObject requestTossPaymentCancel(String paymentKey, String cancelReason) throws Exception {
-        String secretKey = System.getenv(TOSS_SECRET_KEY_ENV);
+        String secretKey = env.getProperty(TOSS_SECRET_KEY_PROP);
         if (secretKey == null || secretKey.isEmpty()) {
-            throw new IllegalStateException("토스 시크릿키 환경변수(" + TOSS_SECRET_KEY_ENV + ")가 설정되지 않았습니다.");
+            throw new IllegalStateException("토스 시크릿키 설정(" + TOSS_SECRET_KEY_PROP + ")가 설정되지 않았습니다.");
         }
 
         JSONObject requestBody = new JSONObject();
         requestBody.put("cancelReason", cancelReason == null || cancelReason.isEmpty() ? "예약충전 결제 취소" : cancelReason);
 
         String encodedPaymentKey = URLEncoder.encode(paymentKey, StandardCharsets.UTF_8);
-        JSONObject responseBody = postJson(tossApiHost + PAYMENT_PATH + encodedPaymentKey + "/cancel", secretKey, requestBody);
+        JSONObject responseBody = postJson(tossApiHost() + PAYMENT_PATH + encodedPaymentKey + "/cancel", secretKey, requestBody);
 
         int statusCode = (Integer) responseBody.get("statusCode");
         if (statusCode != 200) {

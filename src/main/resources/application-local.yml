@@ -25,3 +25,12 @@ spring:
 logging:
   file:
     name: ./logs/hmbatch.log
+
+## TossPaymentClient 전용 설정 (실제 운영에선 OS 환경변수 또는 WAS 밖 외부 설정파일로 분리해야 함 -
+## 여기선 로컬 개발 편의상 임시로 둠. 아무 값이나 넣어도 됨 - requestNiceCharge 가 스텁이라
+## 실제 토스 API 호출까지는 안 가고 중간에 끝남 (결제 테스트 자체가 목적이 아님).
+## 읽는 법: env.getProperty("TOSS_BILLING.SECRET_KEY") (들여쓰기 중첩 = 점 표기)
+TOSS_BILLING:
+  SECRET_KEY: test_sk_local_dummy_0000000000
+  MID: test_mid_local_dummy          # 현재 코드에선 안 씀 (회사 yml 구조 맞추려고 자리만 둠)
+  # API_HOST: https://api.tosspayments.com   # 기본값과 같아서 생략해도 됨
