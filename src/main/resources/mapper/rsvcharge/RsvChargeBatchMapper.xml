@@ -16,6 +16,9 @@
            GRANT INSERT ON AP_CUST_PNT_AUTO_CHRG_HIS  TO hmbatch;  (chargeOne() 결제 이력 적재용, 2026-09-30 추가)
            GRANT SELECT ON AP_CUST_PNT_INF            TO hmbatch;
            GRANT SELECT ON CU_CUST_INF                TO hmbatch;  (결제 요청용 고객명/이메일 조회, 2026-09-30 추가)
+           GRANT SELECT ON PE_CUST_PNT_INF            TO hmbatch;  (보유한도 체크용, 2026-10-12 추가 -
+           GRANT SELECT ON PE_CRD_MST                 TO hmbatch;   로컬엔 테이블이 없어서
+           GRANT SELECT ON CM_OPER_BSIC_MST           TO hmbatch;   docs/sql/local-보유한도-테이블.sql 로 생성)
        실제 회사 환경에서는 스키마 접두어를 직접 박기보다 DB Link/동의어(synonym)를 쓰는 게
        일반적일 것으로 추정 - 여기선 로컬에 두 스키마가 따로 있어서 가장 단순한 방식으로 연결.
 
@@ -25,6 +28,21 @@
     두 배치는 트리거 조건이 완전히 다르므로 같은 쿼리에 억지로 안 합침.
 -->
 <mapper namespace="com.hm.batch.rsvcharge.mapper.RsvChargeBatchMapper">
+
+    <!-- ============================================================
+         0. 보유한도 체크 (2026-10-12 추가) - 아래 지정일/금액부족 두 수집 쿼리에 같은 컬럼/조인을 각각 직접 넣음.
+         정책: "배치 시점에 잔액 한도 초과 예상 → 해당 유저 배치 스킵(Skip) + 앱푸시".
+         회사 hmfrnt PEAPrepPointDAO.selectPeCustPntInf 와 같은 기준:
+           - 보유한도 = PE_CRD_MST.CERT_YN 이 'Y' 면 CM_OPER_BSIC_MST 'AP19'(200만), NULL/'N' 이면 'AP09'(50만)
+             (PE_CRD_MST 는 PE_CUST_PNT_INF 기준으로 조인 - 원본과 동일)
+           - 잔액     = PE_CUST_PNT_INF.AVAL_PNT (행 없으면 0)
+           - 적용기간 = APLY_STRT_DT ~ APLY_END_DT. 원본은 SYSDATE 기준이지만 배치는 baseDt 기준으로 비교
+           - 설정값(AP09/AP19)이 없으면 기본 50만으로 본다 (NVL)
+         여기선 값만 내려주고 스킵 여부는 Java(서비스 chargeOne)에서 판단한다 - 쿼리에서 걸러버리면
+         스킵된 고객의 실패 이력/앱푸시를 남길 수 없어서.
+         한도를 스칼라 서브쿼리로 둔 이유: 적용기간이 겹치는 행이 잘못 2건 들어가면 JOIN 은 대상 행이
+         복제돼 중복 결제가 나지만, 스칼라 서브쿼리는 ORA-01427 로 배치가 멈춰서 바로 드러남.
+         ============================================================ -->
 
     <!-- ============================================================
          1. 지정일 배치 - RSV_CHRG_MTHD_GBCD = '02'
@@ -52,8 +70,25 @@
             , a2.BILL_KEY                          AS PTY2_BILL_KEY
             , a2.BANK_GBCD                         AS PTY2_BANK_GBCD
             , a2.ACNT_NO                           AS PTY2_ACNT_NO
+            , NVL(pe.AVAL_PNT, 0)                  AS PE_AVAL_PNT     -- 선불 보유 잔액 (보유한도 비교 대상)
+            , NVL(CASE WHEN NVL(crd.CERT_YN, 'N') = 'Y'
+                   THEN (SELECT TO_NUMBER(m.OPER_BSIC_VAL)
+                           FROM MMALL.CM_OPER_BSIC_MST m
+                          WHERE TO_CHAR(#{baseDt}, 'YYYYMMDD') BETWEEN m.APLY_STRT_DT AND m.APLY_END_DT
+                            AND m.USE_YN = 'Y'
+                            AND m.OPER_BSIC_GBCD = 'AP19')
+                   ELSE (SELECT TO_NUMBER(m.OPER_BSIC_VAL)
+                           FROM MMALL.CM_OPER_BSIC_MST m
+                          WHERE TO_CHAR(#{baseDt}, 'YYYYMMDD') BETWEEN m.APLY_STRT_DT AND m.APLY_END_DT
+                            AND m.USE_YN = 'Y'
+                            AND m.OPER_BSIC_GBCD = 'AP09')
+              END, 500000)                         AS HOLD_LMT_PNT    -- 보유한도 (설정 없으면 기본 50만)
         FROM
               MMALL.AP_CUST_RSV_CHRG_REQ_DTL d
+        LEFT JOIN MMALL.PE_CUST_PNT_INF pe
+               ON pe.MCUST_NO = d.MCUST_NO
+        LEFT JOIN MMALL.PE_CRD_MST crd
+               ON crd.MCUST_NO = pe.MCUST_NO
         LEFT JOIN MMALL.AP_CUST_CHRG_ACNT_MNG a1
                ON a1.MCUST_NO = d.MCUST_NO AND a1.ACNT_SEQ = d.PTY1_ACNT_SEQ
         LEFT JOIN MMALL.AP_CUST_CHRG_ACNT_MNG a2
@@ -107,18 +142,21 @@
                   )
                 )
                 OR
-                <!-- (B) 매월 : 이 고객이 이번 달에 매월 지정일 충전을 한 번이라도 성공했으면 제외 (월 단위, REQ_SEQ 무관).
-                     매월은 등록 시 고객당 1건으로 막혀 있으므로(java-goods-legacy selectRsvChrgDupCnt) 고객 기준으로 봄.
-                     → 월중 충전일 변경(5일→20일), 해제 후 재등록, 같은 달 안에서 baseDt 지정 재실행으로 인한 중복 결제를 막음. -->
+                <!-- (B) 매월 : 같은 예약건(REQ_SEQ)이 이번 달에 이미 성공했으면 제외 (월 단위, 예약건별). 2026-10-08 변경.
+                     매월은 여러 건 등록이 가능해져서(java-goods-legacy selectRsvChrgDupCnt: 충전일이 같을 때만 중복)
+                     고객 단위가 아니라 예약건(REQ_SEQ) 단위로 본다. REQ_SEQ 는 고객 안에서 유일하므로 충전방법/주기 조건은 불필요.
+                       예) 28일 건 + 30일 건 → 2월(평년)엔 둘 다 28일이 실행일 → 각각 1번씩 총 2번 결제되는 게 정상.
+                           (한 건이 성공해도 다른 건은 REQ_SEQ 가 달라서 막히지 않음)
+                           같은 건이 같은 달에 또 실행되는 것(baseDt 재실행, 월중 충전일 변경)은 막음.
+                     ⚠️ 해제 후 재등록은 새 REQ_SEQ 라서 같은 달에 한 번 더 결제될 수 있음 (고객 단위 제한은 없앴음). -->
                 (
                       d.RSV_CHRG_PRID_GBCD = '02'
                   AND NOT EXISTS (
                         SELECT 1
                           FROM MMALL.AP_CUST_PNT_AUTO_CHRG_HIS h
                          WHERE h.MCUST_NO = d.MCUST_NO
+                           AND h.REQ_SEQ = d.REQ_SEQ
                            AND h.CHRG_TYPE_GBCD = '02'                      -- 02 = 예약충전
-                           AND h.RSV_CHRG_MTHD_GBCD = '02'                  -- 지정일
-                           AND h.RSV_CHRG_PRD_GBCD = '02'                   -- 매월 (HIS 쪽 컬럼명은 PRD)
                            AND h.PROC_RST_GBCD = '01'                       -- 01 = 성공
                            AND SUBSTR(h.EXEC_DTM, 1, 6) = TO_CHAR(#{baseDt}, 'YYYYMM')
                   )
@@ -159,8 +197,25 @@
             , a2.BILL_KEY                           AS PTY2_BILL_KEY
             , a2.BANK_GBCD                          AS PTY2_BANK_GBCD
             , a2.ACNT_NO                            AS PTY2_ACNT_NO
+            , NVL(pe.AVAL_PNT, 0)                  AS PE_AVAL_PNT     -- 선불 보유 잔액 (보유한도 비교 대상)
+            , NVL(CASE WHEN NVL(crd.CERT_YN, 'N') = 'Y'
+                   THEN (SELECT TO_NUMBER(m.OPER_BSIC_VAL)
+                           FROM MMALL.CM_OPER_BSIC_MST m
+                          WHERE TO_CHAR(#{baseDt}, 'YYYYMMDD') BETWEEN m.APLY_STRT_DT AND m.APLY_END_DT
+                            AND m.USE_YN = 'Y'
+                            AND m.OPER_BSIC_GBCD = 'AP19')
+                   ELSE (SELECT TO_NUMBER(m.OPER_BSIC_VAL)
+                           FROM MMALL.CM_OPER_BSIC_MST m
+                          WHERE TO_CHAR(#{baseDt}, 'YYYYMMDD') BETWEEN m.APLY_STRT_DT AND m.APLY_END_DT
+                            AND m.USE_YN = 'Y'
+                            AND m.OPER_BSIC_GBCD = 'AP09')
+              END, 500000)                         AS HOLD_LMT_PNT    -- 보유한도 (설정 없으면 기본 50만)
         FROM
               MMALL.AP_CUST_RSV_CHRG_REQ_DTL d
+        LEFT JOIN MMALL.PE_CUST_PNT_INF pe
+               ON pe.MCUST_NO = d.MCUST_NO
+        LEFT JOIN MMALL.PE_CRD_MST crd
+               ON crd.MCUST_NO = pe.MCUST_NO
         LEFT JOIN MMALL.AP_CUST_PNT_INF p
                ON p.MCUST_NO = d.MCUST_NO             -- 고객 포인트 현황 (가용포인트 조회용). 행 없을 수 있어 LEFT JOIN
         LEFT JOIN MMALL.AP_CUST_CHRG_ACNT_MNG a1
@@ -249,7 +304,6 @@
           , RSV_CHRG_PRD_GBCD
           , RSV_CHRG_DLU_GBCD
           , RSV_BSIC_AMT_GBCD
-          , ACNT_CHRG_AMT
           , REAL_CHRG_AMT
           , ACNT_SEQ
           , BANK_GBCD
@@ -271,7 +325,6 @@
           , #{rsvChrgPrdGbcd, jdbcType=VARCHAR}
           , #{rsvChrgDluGbcd, jdbcType=VARCHAR}
           , #{rsvBsicAmtGbcd, jdbcType=VARCHAR}
-          , #{acntChrgAmt, jdbcType=NUMERIC}
           , #{realChrgAmt, jdbcType=NUMERIC}
           , #{acntSeq, jdbcType=NUMERIC}
           , #{bankGbcd, jdbcType=VARCHAR}

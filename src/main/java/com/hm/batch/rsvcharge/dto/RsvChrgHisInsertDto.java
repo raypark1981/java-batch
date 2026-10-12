@@ -19,8 +19,7 @@ public class RsvChrgHisInsertDto {
     private String rsvChrgPrdGbcd;    // 예약충전주기구분코드 (지정일 배치만, 금액부족은 null)
     private String rsvChrgDluGbcd;    // 예약충전일구분코드 (지정일 배치만, 금액부족은 null)
     private String rsvBsicAmtGbcd;
-    private Integer acntChrgAmt;
-    private Integer realChrgAmt;
+    private Integer realChrgAmt;         // 실충전금액 (성공 시 결제 금액, 실패는 0). ACNT_CHRG_AMT 컬럼은 삭제됨
     private Integer acntSeq;
     private String bankGbcd;
     private String acntNo;

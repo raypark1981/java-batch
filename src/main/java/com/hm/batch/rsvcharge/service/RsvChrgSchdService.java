@@ -75,6 +75,18 @@ public class RsvChrgSchdService {
      * 등록 시점에 고정된 RSV_CHRG_AMT 를 그대로 쓴다. 1순위 계좌만 시도(2순위 재시도 없음).
      */
     private void chargeOne(RsvChargeTargetDto t) {
+        // 보유한도 체크 (2026-10-12). 정책: 배치 시점에 "잔액 + 충전금액 > 보유한도" 가 예상되면 결제하지 않고 스킵.
+        // 한도까지만 잘라서 충전하지 않는다(자동충전과 다름) - 이번 회차는 통째로 건너뜀.
+        // 보유한도는 쿼리에서 설정이 없으면 기본 50만으로 채워서 내려오므로 null 아님.
+        if (t.getPeAvalPnt() + t.getRsvChrgAmt() > t.getHoldLmtPnt()) {
+            log.warn("  - [지정일 충전 스킵] 보유한도 초과 예상 - mcustNo={}, reqSeq={}, 잔액={}, 충전금액={}, 보유한도={}",
+                    t.getMcustNo(), t.getReqSeq(), t.getPeAvalPnt(), t.getRsvChrgAmt(), t.getHoldLmtPnt());
+            insertAutoChrgHis(t, null, 0, PROC_RST_FAIL, "LMT_EXCD", "보유 한도 초과로 예약충전 실패");
+
+            // TODO 앱푸시 발송 ("보유 한도 초과로 예약충전 실패") - 푸시 발송 모듈 미확인, 현재는 로그/이력만 남김
+            return;
+        }
+
         if (t.getPty1BillKey() == null || t.getPty1BillKey().isEmpty()) {
             log.warn("  - [지정일 충전 스킵] 1순위 계좌 빌링키 없음 - mcustNo={}, reqSeq={}", t.getMcustNo(), t.getReqSeq());
             insertAutoChrgHis(t, null, 0, PROC_RST_FAIL, "NO_BILLKEY", "1순위 계좌 빌링키가 없습니다.");
@@ -133,7 +145,6 @@ public class RsvChrgSchdService {
         his.setRsvChrgPrdGbcd(t.getRsvChrgPridGbcd());
         his.setRsvChrgDluGbcd(t.getRsvChrgDluGbcd());
         his.setRsvBsicAmtGbcd(t.getRsvBsicAmtGbcd());
-        his.setAcntChrgAmt(t.getRsvChrgAmt());
         his.setRealChrgAmt(PROC_RST_SUCCESS.equals(procRstGbcd) ? realChrgAmt : 0);
         his.setAcntSeq(t.getPty1AcntSeq());
         his.setBankGbcd(t.getPty1BankGbcd());
