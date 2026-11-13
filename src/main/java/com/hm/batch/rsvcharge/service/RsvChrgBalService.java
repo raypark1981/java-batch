@@ -3,6 +3,7 @@ package com.hm.batch.rsvcharge.service;
 import com.hm.batch.rsvcharge.dto.CustInfoDto;
 import com.hm.batch.rsvcharge.dto.RsvChargeTargetDto;
 import com.hm.batch.rsvcharge.dto.RsvChrgHisInsertDto;
+import com.hm.batch.rsvcharge.dto.RsvChrgResultDto;
 import com.hm.batch.rsvcharge.exception.AutoChargeException;
 import com.hm.batch.rsvcharge.mapper.RsvChargeBatchMapper;
 import org.json.simple.JSONObject;
@@ -40,6 +41,9 @@ public class RsvChrgBalService {
     @Autowired
     private TossPaymentClient tossPaymentClient;
 
+    @Autowired
+    private RsvChrgMessageSender rsvChrgMessageSender;
+
     public void processRsvChrgBalBatch() {
         processRsvChrgBalBatch(LocalDate.now());
     }
@@ -51,9 +55,27 @@ public class RsvChrgBalService {
         List<RsvChargeTargetDto> targets = rsvChargeBatchMapper.selectRsvChrgTargetByBalance(params);
         log.info(">>> [금액부족 예약충전] baseDt={}, 대상 {}건", baseDt, targets.size());
 
+        // 건별로 결과 메시지 발송 (2026-10-30). chargeOne 이 결과를 돌려주고, 예상 못 한 예외(DB 오류 등)는
+        // 여기서 잡아 실패로 처리 - 한 건 오류로 나머지 고객 처리가 멈추지 않게.
+        int successCnt = 0;
+        int failCnt = 0;
         for (RsvChargeTargetDto t : targets) {
-            chargeOne(t);
+            RsvChrgResultDto result;
+            try {
+                result = chargeOne(t);
+            } catch (Exception e) {
+                log.error("  - [금액부족 충전 오류] 예상치 못한 예외 - mcustNo={}, reqSeq={}", t.getMcustNo(), t.getReqSeq(), e);
+                result = RsvChrgResultDto.fail("SYS_ERR", e.getMessage());
+            }
+
+            if (result.isSuccess()) {
+                successCnt++;
+            } else {
+                failCnt++;
+            }
+            rsvChrgMessageSender.sendResult("금액부족", t, result);
         }
+        log.info(">>> [금액부족 예약충전 완료] baseDt={}, 대상 {}건, 성공 {}건, 실패 {}건", baseDt, targets.size(), successCnt, failCnt);
     }
 
     /**
@@ -61,7 +83,7 @@ public class RsvChrgBalService {
      * NICE 포인트 충전 → 실패 시 취소 → 이력 등록). rsvChrgPrdGbcd/rsvChrgDluGbcd 는 지정일 전용
      * 필드라 이 배치에선 null 로 남긴다.
      */
-    private void chargeOne(RsvChargeTargetDto t) {
+    private RsvChrgResultDto chargeOne(RsvChargeTargetDto t) {
         // 보유한도 체크 (2026-10-12). 정책: 배치 시점에 "잔액 + 충전금액 > 보유한도" 가 예상되면 결제하지 않고 스킵.
         // 한도까지만 잘라서 충전하지 않는다(자동충전과 다름) - 이번 회차는 통째로 건너뜀.
         // 보유한도는 쿼리에서 설정이 없으면 기본 50만으로 채워서 내려오므로 null 아님.
@@ -69,14 +91,13 @@ public class RsvChrgBalService {
             log.warn("  - [금액부족 충전 스킵] 보유한도 초과 예상 - mcustNo={}, reqSeq={}, 잔액={}, 충전금액={}, 보유한도={}",
                     t.getMcustNo(), t.getReqSeq(), t.getPeAvalPnt(), t.getRsvChrgAmt(), t.getHoldLmtPnt());
             insertAutoChrgHis(t, null, 0, PROC_RST_FAIL, "LMT_EXCD", "보유 한도 초과로 예약충전 실패");
-            // TODO 앱푸시 발송 ("보유 한도 초과로 예약충전 실패") - 푸시 발송 모듈 미확인, 현재는 로그/이력만 남김
-            return;
+            return RsvChrgResultDto.fail("LMT_EXCD", "보유 한도 초과로 예약충전 실패");
         }
 
         if (t.getPty1BillKey() == null || t.getPty1BillKey().isEmpty()) {
             log.warn("  - [금액부족 충전 스킵] 1순위 계좌 빌링키 없음 - mcustNo={}, reqSeq={}", t.getMcustNo(), t.getReqSeq());
             insertAutoChrgHis(t, null, 0, PROC_RST_FAIL, "NO_BILLKEY", "1순위 계좌 빌링키가 없습니다.");
-            return;
+            return RsvChrgResultDto.fail("NO_BILLKEY", "1순위 계좌 빌링키가 없습니다.");
         }
 
         int chargeAmt = t.getRsvChrgAmt();
@@ -94,7 +115,7 @@ public class RsvChrgBalService {
             log.warn("  - [금액부족 충전 실패] mcustNo={}, reqSeq={}, pty1AcntSeq={}, amount={}, 사유={}",
                     t.getMcustNo(), t.getReqSeq(), t.getPty1AcntSeq(), chargeAmt, e.getMessage());
             insertAutoChrgHis(t, null, chargeAmt, PROC_RST_FAIL, errCd, e.getMessage());
-            return;
+            return RsvChrgResultDto.fail(errCd, e.getMessage());
         }
 
         String paymentKey = (String) tossPayment.get("paymentKey");
@@ -111,12 +132,21 @@ public class RsvChrgBalService {
                 errMsg = "NICE 포인트 충전 실패, 토스 결제 취소도 실패: " + cancelEx.getMessage();
             }
             insertAutoChrgHis(t, paymentKey, realChrgAmt, PROC_RST_FAIL, "NICE_FAIL", errMsg);
-            return;
+            return RsvChrgResultDto.fail("NICE_FAIL", errMsg);
         }
 
         log.info("  - [금액부족 충전 성공] mcustNo={}, reqSeq={}, pty1AcntSeq={}, amount={}, paymentKey={}",
                 t.getMcustNo(), t.getReqSeq(), t.getPty1AcntSeq(), realChrgAmt, paymentKey);
-        insertAutoChrgHis(t, paymentKey, realChrgAmt, PROC_RST_SUCCESS, null, null);
+        // 여기까지 오면 돈은 이미 결제/충전됨 - 이력 저장이 실패해도 고객에겐 "성공"이 맞다.
+        // 예외를 그대로 던지면 루프에서 실패 메시지가 나가버리므로 여기서 잡고 성공으로 돌려준다.
+        // (단 성공 이력이 없으면 중복방지에 안 걸려 재실행 시 다시 결제될 수 있음 - 반드시 확인해야 하는 상황이라 ERROR 로그)
+        try {
+            insertAutoChrgHis(t, paymentKey, realChrgAmt, PROC_RST_SUCCESS, null, null);
+        } catch (Exception e) {
+            log.error("  - [금액부족 충전 성공했으나 이력 저장 실패] 재실행 시 중복 결제 주의 - mcustNo={}, reqSeq={}, amount={}, paymentKey={}",
+                    t.getMcustNo(), t.getReqSeq(), realChrgAmt, paymentKey, e);
+        }
+        return RsvChrgResultDto.success(realChrgAmt);
     }
 
     private void insertAutoChrgHis(RsvChargeTargetDto t, String paymentKey, int realChrgAmt,

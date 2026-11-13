@@ -91,8 +91,10 @@
                ON crd.MCUST_NO = pe.MCUST_NO
         LEFT JOIN MMALL.AP_CUST_CHRG_ACNT_MNG a1
                ON a1.MCUST_NO = d.MCUST_NO AND a1.ACNT_SEQ = d.PTY1_ACNT_SEQ
+              AND (a1.DEL_YN IS NULL OR a1.DEL_YN != 'Y')   -- 삭제된 계좌는 조인 안 함 → 빌링키 NULL
         LEFT JOIN MMALL.AP_CUST_CHRG_ACNT_MNG a2
                ON a2.MCUST_NO = d.MCUST_NO AND a2.ACNT_SEQ = d.PTY2_ACNT_SEQ
+              AND (a2.DEL_YN IS NULL OR a2.DEL_YN != 'Y')   -- 삭제된 계좌는 조인 안 함 → 빌링키 NULL
         WHERE
               (d.DEL_YN IS NULL OR d.DEL_YN != 'Y')      -- 삭제(해제)된 예약충전 제외
           AND d.RSV_CHRG_MTHD_GBCD = '02'                 -- 지정일 방식만. 금액부족(01)은 별도 쿼리(아래)
@@ -220,8 +222,10 @@
                ON p.MCUST_NO = d.MCUST_NO             -- 고객 포인트 현황 (가용포인트 조회용). 행 없을 수 있어 LEFT JOIN
         LEFT JOIN MMALL.AP_CUST_CHRG_ACNT_MNG a1
                ON a1.MCUST_NO = d.MCUST_NO AND a1.ACNT_SEQ = d.PTY1_ACNT_SEQ
+              AND (a1.DEL_YN IS NULL OR a1.DEL_YN != 'Y')   -- 삭제된 계좌는 조인 안 함 → 빌링키 NULL
         LEFT JOIN MMALL.AP_CUST_CHRG_ACNT_MNG a2
                ON a2.MCUST_NO = d.MCUST_NO AND a2.ACNT_SEQ = d.PTY2_ACNT_SEQ
+              AND (a2.DEL_YN IS NULL OR a2.DEL_YN != 'Y')   -- 삭제된 계좌는 조인 안 함 → 빌링키 NULL
         WHERE
               (d.DEL_YN IS NULL OR d.DEL_YN != 'Y')  -- 삭제(해제)된 예약충전 제외
           AND d.RSV_CHRG_MTHD_GBCD = '01'             -- 금액부족 방식만. 지정일(02)은 위 쿼리에서
@@ -276,7 +280,7 @@
         /* RsvChargeBatchMapper.selectCustInfo - 결제요청용 고객명/이메일 조회 */
         SELECT
               CUST_NM
-            , EMAIL_ADDR
+            , EMAIL_ADR
         FROM
               MMALL.CU_CUST_INF
         WHERE
