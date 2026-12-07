@@ -94,7 +94,9 @@ public class RsvChrgSchdService {
      * 대상 1건 결제. PEAAutoChargeServiceImpl.requestAutoCharge() 와 동일 순서:
      * 빌링키 확인 → 토스 결제 → NICE 포인트 충전 → (NICE 실패 시 토스 결제 취소) → 이력 등록.
      * 자동충전과 다른 점: 충전금액을 산정(PEAAutoChargeUtil.calculateChargeAmount)하지 않고
-     * 등록 시점에 고정된 RSV_CHRG_AMT 를 그대로 쓴다. 1순위 계좌만 시도(2순위 재시도 없음).
+     * 등록 시점에 고정된 RSV_CHRG_AMT 를 그대로 쓴다.
+     * 계좌는 1순위 → 2순위 순으로 시도한다(2026-12-02): 1순위 토스 결제가 실패하면 2순위로 한 번 더. 결제는 최대 2번.
+     * 단 결제 승인 타임아웃(CONN_ERROR)은 이중 결제를 막으려고 2순위로 넘어가지 않고, NICE 충전 실패는 계좌 문제가 아니라 재시도하지 않는다.
      */
     private RsvChrgResultDto chargeOne(RsvChargeTargetDto t) {
         // 보유한도 체크 (2026-10-12). 정책: 배치 시점에 "잔액 + 충전금액 > 보유한도" 가 예상되면 결제하지 않고 스킵.
@@ -103,13 +105,15 @@ public class RsvChrgSchdService {
         if (t.getPeAvalPnt() + t.getRsvChrgAmt() > t.getHoldLmtPnt()) {
             log.warn("  - [지정일 충전 스킵] 보유한도 초과 예상 - mcustNo={}, reqSeq={}, 잔액={}, 충전금액={}, 보유한도={}",
                     t.getMcustNo(), t.getReqSeq(), t.getPeAvalPnt(), t.getRsvChrgAmt(), t.getHoldLmtPnt());
-            insertAutoChrgHis(t, null, 0, PROC_RST_FAIL, "LMT_EXCD", "보유 한도 초과로 예약충전 실패");
+            insertAutoChrgHis(t, null, null, 0, PROC_RST_FAIL, "LMT_EXCD", "보유 한도 초과로 예약충전 실패");
             return RsvChrgResultDto.fail("LMT_EXCD", "보유 한도 초과로 예약충전 실패");
         }
 
-        if (t.getPty1BillKey() == null || t.getPty1BillKey().isEmpty()) {
-            log.warn("  - [지정일 충전 스킵] 1순위 계좌 빌링키 없음 - mcustNo={}, reqSeq={}", t.getMcustNo(), t.getReqSeq());
-            insertAutoChrgHis(t, null, 0, PROC_RST_FAIL, "NO_BILLKEY", "1순위 계좌 빌링키가 없습니다.");
+        // 결제를 시도할 계좌: 1순위 → 2순위 (빌링키 없는 계좌는 제외). 하나도 없으면 결제할 수 없다.
+        List<RsvChargeTargetDto.ChargeAcnt> acnts = t.chargeAcnts();
+        if (acnts.isEmpty()) {
+            log.warn("  - [지정일 충전 스킵] 결제 가능한 계좌(빌링키) 없음 - mcustNo={}, reqSeq={}", t.getMcustNo(), t.getReqSeq());
+            insertAutoChrgHis(t, null, null, 0, PROC_RST_FAIL, "NO_BILLKEY", "1순위 계좌 빌링키가 없습니다.");
             return RsvChrgResultDto.fail("NO_BILLKEY", "1순위 계좌 빌링키가 없습니다.");
         }
 
@@ -119,16 +123,32 @@ public class RsvChrgSchdService {
         String customerEmail = custInfo == null ? null : custInfo.getEmailAddr();
         String customerName = custInfo == null ? null : custInfo.getCustNm();
 
-        JSONObject tossPayment;
-        try {
-            tossPayment = tossPaymentClient.requestTossBillingPayment(t.getPty1BillKey(), t.getPty1CustKey(), chargeAmt,
-                    tossPaymentClient.makeOrderId(t), "예약충전", customerEmail, customerName);
-        } catch (Exception e) {
-            String errCd = e instanceof AutoChargeException ? ((AutoChargeException) e).getErrCd() : "BILLING_FAILED";
-            log.warn("  - [지정일 충전 실패] mcustNo={}, reqSeq={}, pty1AcntSeq={}, amount={}, 사유={}",
-                    t.getMcustNo(), t.getReqSeq(), t.getPty1AcntSeq(), chargeAmt, e.getMessage());
-            insertAutoChrgHis(t, null, chargeAmt, PROC_RST_FAIL, errCd, e.getMessage());
-            return RsvChrgResultDto.fail(errCd, e.getMessage());
+        // 1순위 → 2순위 순으로 토스 결제를 시도한다. 한 계좌라도 성공하면 그 계좌로 이후 단계(NICE 충전)를 진행한다.
+        // 실패한 계좌마다 실패 이력을 남기고, 마지막 계좌까지 실패하면 그 실패를 결과로 돌려준다(고객 메시지는 최종 결과 1번만 나간다).
+        // 결제 승인 타임아웃(CONN_ERROR)은 토스에서 결제가 됐을 수 있어 다른 계좌로 다시 결제하면 이중 결제가 되므로 넘어가지 않는다.
+        RsvChargeTargetDto.ChargeAcnt acnt = null;
+        JSONObject tossPayment = null;
+        for (int i = 0; i < acnts.size(); i++) {
+            RsvChargeTargetDto.ChargeAcnt candidate = acnts.get(i);
+            boolean lastCandidate = i == acnts.size() - 1;
+            // 토스 orderId 는 초 단위라 바로 이어지는 재시도와 겹칠 수 있어 재시도(2번째~)에는 순번을 붙인다
+            String orderId = tossPaymentClient.makeOrderId(t) + (i == 0 ? "" : "_" + (i + 1));
+            try {
+                tossPayment = tossPaymentClient.requestTossBillingPayment(candidate.getBillKey(), candidate.getCustKey(), chargeAmt,
+                        orderId, "예약충전", customerEmail, customerName);
+                acnt = candidate;
+                break;
+            } catch (Exception e) {
+                String errCd = e instanceof AutoChargeException ? ((AutoChargeException) e).getErrCd() : "BILLING_FAILED";
+                log.warn("  - [지정일 충전 실패] mcustNo={}, reqSeq={}, acntSeq={}, amount={}, 사유={}",
+                        t.getMcustNo(), t.getReqSeq(), candidate.getAcntSeq(), chargeAmt, e.getMessage());
+                insertAutoChrgHis(t, candidate, null, chargeAmt, PROC_RST_FAIL, errCd, e.getMessage());
+                if (lastCandidate || "CONN_ERROR".equals(errCd)) {
+                    return RsvChrgResultDto.fail(errCd, e.getMessage());
+                }
+                log.warn("  - [지정일 충전] 다음 순위 계좌로 재시도 - mcustNo={}, reqSeq={}, 실패 acntSeq={}",
+                        t.getMcustNo(), t.getReqSeq(), candidate.getAcntSeq());
+            }
         }
 
         String paymentKey = (String) tossPayment.get("paymentKey");
@@ -144,17 +164,17 @@ public class RsvChrgSchdService {
                 log.error("NICE 충전 실패 후 토스 결제 취소도 실패 - paymentKey: {}", paymentKey, cancelEx);
                 errMsg = "NICE 포인트 충전 실패, 토스 결제 취소도 실패: " + cancelEx.getMessage();
             }
-            insertAutoChrgHis(t, paymentKey, realChrgAmt, PROC_RST_FAIL, "NICE_FAIL", errMsg);
+            insertAutoChrgHis(t, acnt, paymentKey, realChrgAmt, PROC_RST_FAIL, "NICE_FAIL", errMsg);
             return RsvChrgResultDto.fail("NICE_FAIL", errMsg);
         }
 
-        log.info("  - [지정일 충전 성공] mcustNo={}, reqSeq={}, pty1AcntSeq={}, amount={}, paymentKey={}",
-                t.getMcustNo(), t.getReqSeq(), t.getPty1AcntSeq(), realChrgAmt, paymentKey);
+        log.info("  - [지정일 충전 성공] mcustNo={}, reqSeq={}, acntSeq={}, amount={}, paymentKey={}",
+                t.getMcustNo(), t.getReqSeq(), acnt.getAcntSeq(), realChrgAmt, paymentKey);
         // 여기까지 오면 돈은 이미 결제/충전됨 - 이력 저장이 실패해도 고객에겐 "성공"이 맞다.
         // 예외를 그대로 던지면 루프에서 실패 메시지가 나가버리므로 여기서 잡고 성공으로 돌려준다.
         // (단 성공 이력이 없으면 중복방지에 안 걸려 재실행 시 다시 결제될 수 있음 - 반드시 확인해야 하는 상황이라 ERROR 로그)
         try {
-            insertAutoChrgHis(t, paymentKey, realChrgAmt, PROC_RST_SUCCESS, null, null);
+            insertAutoChrgHis(t, acnt, paymentKey, realChrgAmt, PROC_RST_SUCCESS, null, null);
         } catch (Exception e) {
             log.error("  - [지정일 충전 성공했으나 이력 저장 실패] 재실행 시 중복 결제 주의 - mcustNo={}, reqSeq={}, amount={}, paymentKey={}",
                     t.getMcustNo(), t.getReqSeq(), realChrgAmt, paymentKey, e);
@@ -163,7 +183,7 @@ public class RsvChrgSchdService {
     }
 
     /** 배치 결제 이력(AP_CUST_PNT_AUTO_CHRG_HIS) 등록. PEAAutoChargeServiceImpl.insertAutoChrgHis() 대응. */
-    private void insertAutoChrgHis(RsvChargeTargetDto t, String paymentKey,
+    private void insertAutoChrgHis(RsvChargeTargetDto t, RsvChargeTargetDto.ChargeAcnt acnt, String paymentKey,
                                    int realChrgAmt, String procRstGbcd, String errCd, String errMsgCntn) {
         RsvChrgHisInsertDto his = new RsvChrgHisInsertDto();
         his.setMcustNo(t.getMcustNo());
@@ -175,9 +195,10 @@ public class RsvChrgSchdService {
         his.setRsvChrgDluGbcd(t.getRsvChrgDluGbcd());
         his.setRsvBsicAmtGbcd(t.getRsvBsicAmtGbcd());
         his.setRealChrgAmt(PROC_RST_SUCCESS.equals(procRstGbcd) ? realChrgAmt : 0);
-        his.setAcntSeq(t.getPty1AcntSeq());
-        his.setBankGbcd(t.getPty1BankGbcd());
-        his.setAcntNo(t.getPty1AcntNo());
+        // 결제를 시도한 계좌 정보. 결제 전에 막힌 경우(보유한도 초과/빌링키 없음)는 acnt 가 없어 1순위 계좌 정보를 남긴다.
+        his.setAcntSeq(acnt != null ? acnt.getAcntSeq() : t.getPty1AcntSeq());
+        his.setBankGbcd(acnt != null ? acnt.getBankGbcd() : t.getPty1BankGbcd());
+        his.setAcntNo(acnt != null ? acnt.getAcntNo() : t.getPty1AcntNo());
         his.setProcRstGbcd(procRstGbcd);
         // ERR_CD 컬럼이 VARCHAR2(10) 이라 "BILLING_FAILED"(14자) 같은 실제 코드 문자열도 넘칠 수 있음
         // (ORA-12899 로 로컬 테스트 중 실제로 확인됨) - PEAAutoChargeServiceImpl 이 errMsgCntn 에 이미 쓰던

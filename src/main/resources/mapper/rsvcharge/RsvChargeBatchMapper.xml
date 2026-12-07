@@ -68,6 +68,7 @@
             , a1.ACNT_NO                           AS PTY1_ACNT_NO
             , d.PTY2_ACNT_SEQ
             , a2.BILL_KEY                          AS PTY2_BILL_KEY
+            , a2.CUST_KEY                          AS PTY2_CUST_KEY
             , a2.BANK_GBCD                         AS PTY2_BANK_GBCD
             , a2.ACNT_NO                           AS PTY2_ACNT_NO
             , NVL(pe.AVAL_PNT, 0)                  AS PE_AVAL_PNT     -- 선불 보유 잔액 (보유한도 비교 대상)
@@ -197,6 +198,7 @@
             , a1.ACNT_NO                            AS PTY1_ACNT_NO
             , d.PTY2_ACNT_SEQ
             , a2.BILL_KEY                           AS PTY2_BILL_KEY
+            , a2.CUST_KEY                           AS PTY2_CUST_KEY
             , a2.BANK_GBCD                          AS PTY2_BANK_GBCD
             , a2.ACNT_NO                            AS PTY2_ACNT_NO
             , NVL(pe.AVAL_PNT, 0)                  AS PE_AVAL_PNT     -- 선불 보유 잔액 (보유한도 비교 대상)

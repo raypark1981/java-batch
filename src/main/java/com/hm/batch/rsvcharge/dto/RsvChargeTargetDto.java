@@ -36,8 +36,48 @@ public class RsvChargeTargetDto {
     private String pty1BankGbcd;
     private String pty1AcntNo;
 
-    private Integer pty2AcntSeq;         // 2순위 계좌 (참고용 - 이번 배치는 1순위만 사용)
+    private Integer pty2AcntSeq;         // 2순위 계좌 (1순위 토스 결제가 실패하면 이 계좌로 한 번 더 시도)
     private String pty2BillKey;
+    private String pty2CustKey;          // 2순위 계좌 토스 customerKey
     private String pty2BankGbcd;
     private String pty2AcntNo;
+
+    /** 결제를 시도할 계좌 1건 (빌링키 결제에 필요한 값 + 이력에 남길 계좌 정보). */
+    @Data
+    public static class ChargeAcnt {
+        private Integer acntSeq;
+        private String billKey;
+        private String custKey;
+        private String bankGbcd;
+        private String acntNo;
+    }
+
+    /**
+     * 결제를 시도할 계좌를 시도 순서대로 돌려준다: 1순위 → 2순위. 최대 2건.
+     * 빌링키가 없는 계좌(삭제된 계좌는 조인이 안 돼 빌링키가 NULL)와, 1순위와 같은 계좌를 가리키는 2순위는 뺀다.
+     * MyBatis 가 값으로 채우지 않도록 get 접두어를 쓰지 않는다.
+     */
+    public java.util.List<ChargeAcnt> chargeAcnts() {
+        java.util.List<ChargeAcnt> list = new java.util.ArrayList<>();
+        addIfUsable(list, pty1AcntSeq, pty1BillKey, pty1CustKey, pty1BankGbcd, pty1AcntNo);
+        // 2순위 계좌가 있고(null 아님), 1순위와 다른 계좌일 때만 후보에 넣는다
+        if (pty2AcntSeq != null && !pty2AcntSeq.equals(pty1AcntSeq)) {
+            addIfUsable(list, pty2AcntSeq, pty2BillKey, pty2CustKey, pty2BankGbcd, pty2AcntNo);
+        }
+        return list;
+    }
+
+    private void addIfUsable(java.util.List<ChargeAcnt> list, Integer acntSeq, String billKey, String custKey,
+                             String bankGbcd, String acntNo) {
+        if (billKey == null || billKey.isEmpty()) {
+            return;
+        }
+        ChargeAcnt acnt = new ChargeAcnt();
+        acnt.setAcntSeq(acntSeq);
+        acnt.setBillKey(billKey);
+        acnt.setCustKey(custKey);
+        acnt.setBankGbcd(bankGbcd);
+        acnt.setAcntNo(acntNo);
+        list.add(acnt);
+    }
 }
