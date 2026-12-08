@@ -86,6 +86,9 @@
               END, 500000)                         AS HOLD_LMT_PNT    -- 보유한도 (설정 없으면 기본 50만)
         FROM
               MMALL.AP_CUST_RSV_CHRG_REQ_DTL d
+        JOIN MMALL.CU_CUST_INF c
+               ON c.MCUST_NO = d.MCUST_NO
+              AND c.CUST_JOIN_STAT_GBCD = '01'             -- 정상 고객만 (06=탈퇴 등은 대상에서 제외)
         LEFT JOIN MMALL.PE_CUST_PNT_INF pe
                ON pe.MCUST_NO = d.MCUST_NO
         LEFT JOIN MMALL.PE_CRD_MST crd
@@ -216,6 +219,9 @@
               END, 500000)                         AS HOLD_LMT_PNT    -- 보유한도 (설정 없으면 기본 50만)
         FROM
               MMALL.AP_CUST_RSV_CHRG_REQ_DTL d
+        JOIN MMALL.CU_CUST_INF c
+               ON c.MCUST_NO = d.MCUST_NO
+              AND c.CUST_JOIN_STAT_GBCD = '01'             -- 정상 고객만 (06=탈퇴 등은 대상에서 제외)
         LEFT JOIN MMALL.PE_CUST_PNT_INF pe
                ON pe.MCUST_NO = d.MCUST_NO
         LEFT JOIN MMALL.PE_CRD_MST crd
